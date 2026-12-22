@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use chrono::Utc;
 use rusqlite::params;
 use tempfile::TempDir;
@@ -5,7 +7,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     models::{AssociativeLink, MemoryNode},
-    storage::vector::{vec_to_blob, VectorStore},
+    storage::vector::{VectorStore, vec_to_blob},
     types::{AgentId, LinkType, MemoryLayer, MemoryType, Visibility, VisibilityScope},
 };
 
@@ -101,7 +103,22 @@ async fn memory_health_reports_graph_fragmentation() {
     assert_eq!(islands[0]["size"], 2);
     let members = islands[0]["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);
-    assert!(members.iter().all(|m| m.get("preview").is_some()));
+    let by_id_global = |id: &str| members.iter().find(|m| m["id"] == id).unwrap();
+    assert!(
+        by_id_global(b0.id.0.as_str()).get("preview").is_none(),
+        "Global scope must not leak another agent's owned Private preview"
+    );
+    assert!(by_id_global(b1.id.0.as_str()).get("preview").is_some());
+
+    let bob = VisibilityScope::for_agent(AgentId("bob".into()));
+    let bob_scoped = store.memory_health(&bob).await.unwrap();
+    let bob_members = bob_scoped["graph"]["islands"][0]["members"]
+        .as_array()
+        .unwrap();
+    assert!(
+        bob_members.iter().all(|m| m.get("preview").is_some()),
+        "owning agent bob must see previews for both own private and shared island members"
+    );
 
     let alice = VisibilityScope::for_agent(AgentId("alice".into()));
     let scoped = store.memory_health(&alice).await.unwrap();
@@ -207,16 +224,15 @@ async fn link_reassertion_ratchets_instead_of_wiping() {
     assert!(l.last_traversed.is_some());
 }
 
-/// Regression `C-01` + `H-04`: `vec0` uses `distance_metric=cosine`, upgrades
-/// legacy L2 `vec0` tables automatically on open, and evicts/restores `memory_vectors`
-/// across soft-delete and restore.
+/// Regression `C-01` + `H-04` (Wave 0 PureVecIndex): `PureVecIndex` hydrates from
+/// `memories.embedding` on open, computes exact cosine similarity (`0.60`), evicts
+/// on soft-delete, re-indexes on restore, and enforces read-only `read_conn`.
 #[tokio::test]
-async fn vec0_uses_cosine_metric_auto_upgrades_legacy_l2_and_evicts_on_soft_delete() {
+async fn pure_vec_hydrates_cosine_and_evicts_on_soft_delete() {
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("legacy_l2.db");
+    let db_path = dir.path().join("pure_vec.db");
 
-    // 1. Seed a DB, then downgrade `memory_vectors` to legacy L2 DDL (no distance_metric=cosine)
-    //    to simulate a pre-S2a live workstation brain.
+    // 1. Seed a DB with a live 384-dim embedding blob in `memories.embedding`.
     let node_id = {
         let store = SqliteStore::open(&db_path).await.unwrap();
         assert!(store.vec_available);
@@ -224,7 +240,7 @@ async fn vec0_uses_cosine_metric_auto_upgrades_legacy_l2_and_evicts_on_soft_dele
         store.insert_memory(&node).await.unwrap();
         let mut v = vec![0.0f32; 384];
         v[0] = 0.6;
-        v[1] = 0.8; // unit vector with cos(query=[1,0,...]) == 0.60 (L2 would yield 1 - sqrt(0.8) = 0.1056!)
+        v[1] = 0.8; // unit vector with cos(query=[1,0,...]) == 0.60
         let blob = vec_to_blob(&v);
         {
             let conn = store.conn.lock().await;
@@ -233,37 +249,20 @@ async fn vec0_uses_cosine_metric_auto_upgrades_legacy_l2_and_evicts_on_soft_dele
                 params![blob, node.id.0],
             )
             .unwrap();
-            conn.execute_batch(
-                "DROP TABLE memory_vectors;
-                 CREATE VIRTUAL TABLE memory_vectors USING vec0(embedding float[384]);",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO memory_vectors(rowid, embedding) \
-                 SELECT rowid, embedding FROM memories WHERE id = ?1",
-                params![node.id.0],
-            )
-            .unwrap();
         }
         node.id
     };
 
-    // 2. Re-open: `ensure_cosine_vec0` must detect missing `distance_metric=cosine`,
-    //    rebuild `memory_vectors` with cosine metric, and re-populate live embeddings.
+    // 2. Re-open: `PureVecIndex` must hydrate from `memories.embedding` automatically,
+    //    and `read_conn` must reject writes (`PRAGMA query_only=ON`).
     let store = SqliteStore::open(&db_path).await.unwrap();
     assert!(store.vec_available);
+    assert_eq!(store.vec_index().len(), 1);
     {
-        let conn = store.conn.lock().await;
-        let ddl: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE name='memory_vectors'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
+        let ro = store.read_conn.lock().await;
         assert!(
-            ddl.to_ascii_lowercase().contains("distance_metric=cosine"),
-            "vec0 DDL must contain distance_metric=cosine, got: {ddl}"
+            ro.execute("DELETE FROM memories", []).is_err(),
+            "read_conn must enforce PRAGMA query_only=ON"
         );
     }
 
@@ -279,27 +278,36 @@ async fn vec0_uses_cosine_metric_auto_upgrades_legacy_l2_and_evicts_on_soft_dele
     assert_eq!(hits[0].0, node_id);
     assert!(
         (hits[0].1 - 0.60).abs() < 1e-4,
-        "expected true cosine similarity 0.60 (not L2 0.1056), got {}",
+        "expected true cosine similarity 0.60, got {}",
         hits[0].1
     );
 
-    // 3. Soft-delete must evict the row from `memory_vectors` (`H-04`), and
-    //    `restore_memory` must re-index it back into `memory_vectors`.
-    assert!(store
-        .delete_memory(&node_id, &VisibilityScope::global())
+    // 3. Soft-delete must evict the vector from `PureVecIndex` (`H-04`), and
+    //    `restore_memory` must re-index it back into `PureVecIndex`.
+    assert!(
+        store
+            .delete_memory(&node_id, &VisibilityScope::global())
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.vec_index().len(),
+        0,
+        "soft-delete must evict from PureVecIndex"
+    );
+    let empty_hits = vector
+        .search_by_vector(&query, 5, scope_sql, &scope_params)
         .await
-        .unwrap());
-    {
-        let conn = store.conn.lock().await;
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 0, "soft-delete must evict vec0 row");
-    }
-    assert!(store
-        .restore_memory(&node_id, &VisibilityScope::global())
-        .await
-        .unwrap());
+        .unwrap();
+    assert!(empty_hits.is_empty());
+
+    assert!(
+        store
+            .restore_memory(&node_id, &VisibilityScope::global())
+            .await
+            .unwrap()
+    );
+    assert_eq!(store.vec_index().len(), 1);
     let restored_hits = vector
         .search_by_vector(&query, 5, scope_sql, &scope_params)
         .await
@@ -340,19 +348,23 @@ async fn write_ownership_protects_other_agents_shared_memories_and_trash() {
     let bob = VisibilityScope::for_agent(AgentId("bob".into()));
 
     // Bob CAN read Alice's shared memory...
-    assert!(store
-        .get_memory(&alice_shared.id, &bob)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        store
+            .get_memory(&alice_shared.id, &bob)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     // ...but Bob CANNOT delete, bulk-delete, purge, or rewrite tags on Alice's shared memory!
     assert!(!store.delete_memory(&alice_shared.id, &bob).await.unwrap());
-    assert!(store
-        .bulk_delete(std::slice::from_ref(&alice_shared.id), &bob)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .bulk_delete(std::slice::from_ref(&alice_shared.id), &bob)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(!store.purge_memory(&alice_shared.id, &bob).await.unwrap());
     assert_eq!(
         store
@@ -372,10 +384,12 @@ async fn write_ownership_protects_other_agents_shared_memories_and_trash() {
     // When Alice soft-deletes her own shared memory, Bob's `purge_all_deleted` leaves Alice's trash intact!
     assert!(store.delete_memory(&alice_shared.id, &alice).await.unwrap());
     assert_eq!(store.purge_all_deleted(&bob).await.unwrap(), 0);
-    assert!(store
-        .restore_memory(&alice_shared.id, &alice)
-        .await
-        .unwrap());
+    assert!(
+        store
+            .restore_memory(&alice_shared.id, &alice)
+            .await
+            .unwrap()
+    );
 }
 
 /// Regression `H-06`: `list_prune_candidates` finds low-salience sensory targets
@@ -492,11 +506,13 @@ async fn snake_case_json_matching_tag_merge_dedup_and_episode_watermark() {
     assert_eq!((s0, s1), (0, 1));
 
     // Still open -> not yet in unconsolidated closed queue.
-    assert!(store
-        .list_unconsolidated_episodes(Some("FORGE"), 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .list_unconsolidated_episodes(Some("FORGE"), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Closed -> appears once, then disappears after `mark_episodes_consolidated`.
     store.end_episode("ep_auto", Some("done")).await.unwrap();
@@ -512,9 +528,11 @@ async fn snake_case_json_matching_tag_merge_dedup_and_episode_watermark() {
             .unwrap(),
         1
     );
-    assert!(store
-        .list_unconsolidated_episodes(Some("FORGE"), 10)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        store
+            .list_unconsolidated_episodes(Some("FORGE"), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }

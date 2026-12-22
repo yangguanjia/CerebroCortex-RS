@@ -1,9 +1,9 @@
-use anyhow::{ensure, Result};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use anyhow::{Result, ensure};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::{
+    COND_DIM, DEFAULT_HIDDEN_DIM, DEFAULT_NUM_HEADS, NUM_CONDITIONS, TransitionCondition,
     codec::{decode_cjep, encode_cjep},
-    TransitionCondition, COND_DIM, DEFAULT_HIDDEN_DIM, DEFAULT_NUM_HEADS, NUM_CONDITIONS,
 };
 use crate::config::EMBEDDING_DIM;
 

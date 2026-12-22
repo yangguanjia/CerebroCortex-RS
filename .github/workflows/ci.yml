@@ -1,41 +1,59 @@
-name: CI
+name: CI (Cross-Platform Test & Lint)
 
 on:
   push:
-    branches: [main]
+    branches: ["main"]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
-  CEREBRO_EMBED_MODEL: ""
 
 jobs:
-  check:
-    name: fmt · clippy · test
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  test-core:
+    name: Core Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install system build dependencies
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libfontconfig1-dev libwayland-dev libxkbcommon-dev
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
+        if: matrix.os == 'ubuntu-22.04'
         run: cargo fmt --all -- --check
 
-      - name: Lint workspace (zero warnings)
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Check Nano tier (no-default-features / FTS5-only across lib + binaries)
-        run: cargo check -p cerebro -p cerebro-mcp -p cerebro-api -p cerebro-cli --no-default-features --locked
+      - name: Full test suite (default MIT core)
+        run: cargo test --locked
 
-      - name: Run workspace test suite
-        run: cargo test --workspace --locked
+      - name: Nano check (--no-default-features)
+        if: matrix.os == 'ubuntu-22.04' || matrix.os == 'ubuntu-24.04-arm'
+        run: cargo check --locked --no-default-features -p cerebro -p cerebro-mcp -p cerebro-api -p cerebro-cli
+
+  test-ui:
+    name: UI Observatory Test (ui-slint)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev libgl1-mesa-dev
+
+      - name: Clippy & Test ui-slint (D8 isolated)
+        run: |
+          cargo clippy -p ui-slint --all-targets --locked -- -D warnings
+          cargo test -p ui-slint --locked

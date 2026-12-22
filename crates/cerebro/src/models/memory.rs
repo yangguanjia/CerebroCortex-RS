@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -23,6 +25,19 @@ pub struct MemoryNode {
     pub access_times: Vec<DateTime<Utc>>,
     pub strength: StrengthState,
     pub metadata: serde_json::Value,
+    /// Bi-temporal validity start (`valid_from`). Defaults to `Utc::now()` when deserializing legacy JSON.
+    #[serde(default = "default_valid_from")]
+    pub valid_from: DateTime<Utc>,
+    /// Bi-temporal validity end (`None` = active; `Some(ts)` = superseded/expired).
+    #[serde(default)]
+    pub valid_to: Option<DateTime<Utc>>,
+    /// Pointer to the newer `MemoryId` that superseded this memory (`A > C` sovereign overwrite).
+    #[serde(default)]
+    pub superseded_by: Option<MemoryId>,
+}
+
+fn default_valid_from() -> DateTime<Utc> {
+    Utc::now()
 }
 
 impl MemoryNode {
@@ -46,6 +61,9 @@ impl MemoryNode {
             access_times: vec![now],
             strength: StrengthState::default(),
             metadata: serde_json::Value::Null,
+            valid_from: now,
+            valid_to: None,
+            superseded_by: None,
         }
     }
 
@@ -66,20 +84,27 @@ impl MemoryNode {
         }
     }
 
-    /// Record a successful FSRS review on this recall: recompute stability +
-    /// difficulty from the current retrievability and stamp `last_review = at`.
-    /// A recall is always a SUCCESS in this rating-free model (a lapse is the
-    /// separate forgetting path). This is what lets a memory actually decay over
-    /// time and what populates `fsrs_last_review` — which `activation_at_risk`
-    /// filters on (`WHERE fsrs_last_review IS NOT NULL`), so it was always empty
-    /// before because `last_review` was never set.
+    /// Record an FSRS review on recall: recompute stability + difficulty from
+    /// the current retrievability and stamp `last_review = at`.
+    /// When retrievability has decayed below the lapse floor (`R < 0.2`), the
+    /// review is treated as a re-learning lapse (`update_stability_on_lapse`)
+    /// rather than a smooth recall; otherwise `update_stability_on_recall`
+    /// grows stability gradually.
     pub fn record_recall_review(&mut self, at: DateTime<Utc>) {
         use crate::activation::fsrs;
         let since = self.strength.last_review.unwrap_or(self.created_at);
         let elapsed_days = ((at - since).num_seconds() as f32 / 86_400.0).max(0.0);
         let r = fsrs::retrievability(elapsed_days, self.strength.stability);
-        self.strength.stability =
-            fsrs::update_stability_on_recall(self.strength.stability, self.strength.difficulty, r);
+        if r < 0.2 {
+            self.strength.stability =
+                fsrs::update_stability_on_lapse(self.strength.stability, self.strength.difficulty);
+        } else {
+            self.strength.stability = fsrs::update_stability_on_recall(
+                self.strength.stability,
+                self.strength.difficulty,
+                r,
+            );
+        }
         self.strength.difficulty = fsrs::update_difficulty_on_recall(self.strength.difficulty, r);
         self.strength.last_review = Some(at);
     }
@@ -161,5 +186,25 @@ mod tests {
         );
         // Difficulty stays within the FSRS-valid range.
         assert!((1.0..=10.0).contains(&node.strength.difficulty));
+    }
+
+    #[test]
+    fn record_recall_review_lapses_on_severely_forgotten_memory() {
+        let mut node = MemoryNode::new("stale memory", MemoryType::Semantic);
+        node.strength.stability = 1.0;
+        node.strength.difficulty = 5.0;
+        // 100 days elapsed with S=1.0 → R = 1/(1 + 100/9) ≈ 0.082 < 0.2 → lapse
+        let much_later = node.created_at + chrono::Duration::days(100);
+        node.record_recall_review(much_later);
+        assert!(
+            node.strength.stability < 1.0,
+            "severely decayed memory should lapse: got {}",
+            node.strength.stability
+        );
+        assert!(
+            node.strength.difficulty > 5.0,
+            "low-R review should increase difficulty: got {}",
+            node.strength.difficulty
+        );
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use anyhow::Result;
@@ -8,7 +10,7 @@ use crate::types::VisibilityScope;
 
 impl SqliteStore {
     pub async fn memory_stats(&self) -> Result<serde_json::Value> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let live: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories WHERE deleted_at IS NULL",
             [],
@@ -43,24 +45,22 @@ impl SqliteStore {
             "SELECT model_key, embed_model_id, embed_dim, arch_version, step_count, \
                     ema_loss, ema_surprise, var_surprise, length(weights_blob), updated_at \
              FROM jepa_models ORDER BY model_key ASC",
-        ) {
-            if let Ok(jrows) = jstmt.query_map([], |r| {
-                Ok(serde_json::json!({
-                    "model_key": r.get::<_, String>(0)?,
-                    "embed_model_id": r.get::<_, String>(1)?,
-                    "embed_dim": r.get::<_, i64>(2)?,
-                    "arch_version": r.get::<_, i64>(3)?,
-                    "step_count": r.get::<_, i64>(4)?,
-                    "ema_loss": r.get::<_, f64>(5)?,
-                    "ema_surprise": r.get::<_, f64>(6)?,
-                    "var_surprise": r.get::<_, f64>(7)?,
-                    "blob_bytes": r.get::<_, i64>(8)?,
-                    "updated_at": r.get::<_, String>(9)?,
-                }))
-            }) {
-                for jr in jrows.flatten() {
-                    jepa_models.push(jr);
-                }
+        ) && let Ok(jrows) = jstmt.query_map([], |r| {
+            Ok(serde_json::json!({
+                "model_key": r.get::<_, String>(0)?,
+                "embed_model_id": r.get::<_, String>(1)?,
+                "embed_dim": r.get::<_, i64>(2)?,
+                "arch_version": r.get::<_, i64>(3)?,
+                "step_count": r.get::<_, i64>(4)?,
+                "ema_loss": r.get::<_, f64>(5)?,
+                "ema_surprise": r.get::<_, f64>(6)?,
+                "var_surprise": r.get::<_, f64>(7)?,
+                "blob_bytes": r.get::<_, i64>(8)?,
+                "updated_at": r.get::<_, String>(9)?,
+            }))
+        }) {
+            for jr in jrows.flatten() {
+                jepa_models.push(jr);
             }
         }
 
@@ -126,7 +126,7 @@ impl SqliteStore {
     }
 
     pub async fn emotional_summary(&self, scope: &VisibilityScope) -> Result<serde_json::Value> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT emotional_valence, COUNT(*), AVG(emotional_intensity) \
@@ -174,7 +174,7 @@ impl SqliteStore {
         threshold: f32,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT id, content, fsrs_stability, COALESCE(fsrs_last_review, created_at), \
@@ -228,7 +228,7 @@ impl SqliteStore {
     }
 
     pub async fn memory_health(&self, scope: &VisibilityScope) -> Result<serde_json::Value> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
 
         let stats_sql = format!(
@@ -416,7 +416,7 @@ impl SqliteStore {
     }
 
     pub async fn activation_heatmap(&self, scope: &VisibilityScope) -> Result<serde_json::Value> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT memory_type, strftime('%Y-%m', created_at) as month, COUNT(*) \

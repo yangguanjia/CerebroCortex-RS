@@ -1,4 +1,52 @@
-use crate::config::{FSRS_INITIAL_DIFFICULTY, FSRS_MAX_STABILITY, FSRS_MIN_STABILITY};
+#![forbid(unsafe_code)]
+
+use cerebro_math::fsrs::{
+    FSRS_MAX_DIFFICULTY, FSRS_MAX_STABILITY_BP, FSRS_MIN_DIFFICULTY, FSRS_MIN_STABILITY_BP,
+    clamp_difficulty_int, clamp_stability_bp,
+};
+
+use crate::config::FSRS_INITIAL_DIFFICULTY;
+
+/// Single source of truth for FSRS stability bounds in days (`100 bp = 1.0 day`),
+/// derived directly from the Anneal-verified `cerebro_math::fsrs` constants.
+const MIN_STABILITY_DAYS: f32 = FSRS_MIN_STABILITY_BP as f32 / 100.0;
+const MAX_STABILITY_DAYS: f32 = FSRS_MAX_STABILITY_BP as f32 / 100.0;
+const MIN_DIFFICULTY: f32 = FSRS_MIN_DIFFICULTY as f32;
+const MAX_DIFFICULTY: f32 = FSRS_MAX_DIFFICULTY as f32;
+
+/// Convert FSRS stability in days into formally-bounded basis points (`100 bp = 1.0 day`),
+/// delegating `[FSRS_MIN_STABILITY_BP, FSRS_MAX_STABILITY_BP]` clamping to
+/// `cerebro_math::fsrs::clamp_stability_bp`.
+#[must_use]
+pub fn stability_to_bp(stability: f32) -> u32 {
+    if !stability.is_finite() || stability <= 0.0 {
+        return clamp_stability_bp(0);
+    }
+    let scaled = (stability * 100.0).round();
+    if scaled >= FSRS_MAX_STABILITY_BP as f32 {
+        clamp_stability_bp(FSRS_MAX_STABILITY_BP)
+    } else {
+        clamp_stability_bp(scaled.max(0.0) as u32)
+    }
+}
+
+/// Convert FSRS floating-point difficulty into a formally-bounded integer tier in `[1, 10]`,
+/// delegating clamping to `cerebro_math::fsrs::clamp_difficulty_int`.
+#[must_use]
+pub fn difficulty_tier(difficulty: f32) -> u32 {
+    if !difficulty.is_finite() {
+        return clamp_difficulty_int(FSRS_INITIAL_DIFFICULTY.round() as u32);
+    }
+    if difficulty <= 0.0 {
+        return clamp_difficulty_int(0);
+    }
+    let rounded = difficulty.round();
+    if rounded >= FSRS_MAX_DIFFICULTY as f32 {
+        clamp_difficulty_int(FSRS_MAX_DIFFICULTY)
+    } else {
+        clamp_difficulty_int(rounded as u32)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // FSRS forgetting curve
@@ -24,20 +72,19 @@ pub fn retrievability(elapsed_days: f32, stability: f32) -> f32 {
 
 /// Update stability after a SUCCESSFUL recall.
 ///
-/// FSRS SInc formula:
-///   s_inc = exp(11 − d) × S^{−0.2} × (exp((1 − R) × 9) − 1)
+/// FSRS-4.5 linear-damped SInc formula (Wave 0 fix for 1-recall 365 saturation):
+///   s_inc = 1.54575 × (11 − d) × S^{−0.2} × (exp((1 − R) × 9) − 1)
 ///   new_S = S × (1 + s_inc)
 ///
-/// Matches Python `update_stability_on_recall(stability, difficulty, current_retrievability)`,
-/// hardened against non-positive or `NaN` inputs (`H-05`).
+/// Hardened against non-positive or `NaN` inputs (`H-05`).
 pub fn update_stability_on_recall(stability: f32, difficulty: f32, current_r: f32) -> f32 {
     let s = if stability.is_finite() {
-        stability.max(FSRS_MIN_STABILITY)
+        stability.max(MIN_STABILITY_DAYS)
     } else {
-        FSRS_MIN_STABILITY
+        MIN_STABILITY_DAYS
     };
     let d = if difficulty.is_finite() {
-        difficulty.clamp(1.0, 10.0)
+        difficulty.clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
     } else {
         FSRS_INITIAL_DIFFICULTY
     };
@@ -46,12 +93,12 @@ pub fn update_stability_on_recall(stability: f32, difficulty: f32, current_r: f3
     } else {
         1.0
     };
-    let s_inc = (11.0 - d).exp() * s.powf(-0.2) * ((1.0 - r) * 9.0).exp_m1();
+    let s_inc = 1.54575_f32 * (11.0 - d) * s.powf(-0.2) * ((1.0 - r) * 9.0).exp_m1();
     let new_s = s * (1.0 + s_inc);
     if new_s.is_finite() {
-        new_s.clamp(FSRS_MIN_STABILITY, FSRS_MAX_STABILITY)
+        new_s.clamp(MIN_STABILITY_DAYS, MAX_STABILITY_DAYS)
     } else {
-        FSRS_MAX_STABILITY
+        MAX_STABILITY_DAYS
     }
 }
 
@@ -62,9 +109,9 @@ pub fn update_stability_on_recall(stability: f32, difficulty: f32, current_r: f3
 /// Matches Python `update_stability_on_lapse(stability, difficulty)`, hardened against `NaN` (`H-05`).
 pub fn update_stability_on_lapse(stability: f32, difficulty: f32) -> f32 {
     let s = if stability.is_finite() {
-        stability.max(FSRS_MIN_STABILITY)
+        stability.max(MIN_STABILITY_DAYS)
     } else {
-        FSRS_MIN_STABILITY
+        MIN_STABILITY_DAYS
     };
     let base = if difficulty.is_finite() {
         (11.0 - difficulty).max(0.0)
@@ -73,9 +120,9 @@ pub fn update_stability_on_lapse(stability: f32, difficulty: f32) -> f32 {
     };
     let new_s = s * 0.3 * base.powf(0.2);
     if new_s.is_finite() {
-        new_s.clamp(FSRS_MIN_STABILITY, FSRS_MAX_STABILITY)
+        new_s.clamp(MIN_STABILITY_DAYS, MAX_STABILITY_DAYS)
     } else {
-        FSRS_MIN_STABILITY
+        MIN_STABILITY_DAYS
     }
 }
 
@@ -101,7 +148,7 @@ pub fn update_difficulty_on_recall(difficulty: f32, current_r: f32) -> f32 {
     let delta = -0.8 * (r - 0.5);
     let new_d = 0.9 * (d + delta) + 0.1 * FSRS_INITIAL_DIFFICULTY;
     if new_d.is_finite() {
-        new_d.clamp(1.0, 10.0)
+        new_d.clamp(MIN_DIFFICULTY, MAX_DIFFICULTY)
     } else {
         FSRS_INITIAL_DIFFICULTY
     }
@@ -110,6 +157,7 @@ pub fn update_difficulty_on_recall(difficulty: f32, current_r: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{FSRS_MAX_STABILITY, FSRS_MIN_STABILITY};
 
     // -----------------------------------------------------------------------
     // retrievability
@@ -156,10 +204,55 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
-    fn recall_hits_ceiling() {
-        // All standard cases hit FSRS_MAX_STABILITY — expected from fixtures
+    fn recall_grows_gradually_without_one_shot_saturation() {
+        // Wave 0 fix: d=5, s=1, r=0.9 must NOT saturate to 365.0 in a single recall.
+        // Expected: s_inc = 1.54575 * 6 * 1 * (exp(0.9) - 1) ≈ 13.537 → new_s ≈ 14.537
         let new_s = update_stability_on_recall(1.0, 5.0, 0.9);
-        assert!((new_s - FSRS_MAX_STABILITY).abs() < 1e-4, "got {new_s}");
+        assert!(
+            new_s > 1.0 && new_s < 30.0,
+            "single recall must grow gradually, not saturate to 365.0; got {new_s}"
+        );
+        assert!((new_s - 14.537).abs() < 0.05, "got {new_s}");
+    }
+
+    #[test]
+    fn multi_recall_converges_gradually_toward_ceiling() {
+        let mut s = 1.0_f32;
+        let mut d = 5.0_f32;
+        let mut history = Vec::new();
+        for _ in 0..5 {
+            // Review when retrievability has decayed to ~0.9 (elapsed ≈ s days).
+            let r = retrievability(s, s);
+            let next_s = update_stability_on_recall(s, d, r);
+            if s < FSRS_MAX_STABILITY {
+                assert!(
+                    next_s > s,
+                    "stability must increase on recall before ceiling: {s} -> {next_s}"
+                );
+            } else {
+                assert!(
+                    (next_s - FSRS_MAX_STABILITY).abs() < 1e-4,
+                    "stability at ceiling must remain bounded at {FSRS_MAX_STABILITY}, got {next_s}"
+                );
+            }
+            d = update_difficulty_on_recall(d, r);
+            s = next_s;
+            history.push(s);
+        }
+        assert!(
+            history[0] < FSRS_MAX_STABILITY,
+            "first recall must not hit ceiling: {}",
+            history[0]
+        );
+        assert!(
+            history[1] < FSRS_MAX_STABILITY,
+            "second recall must still be growing gradually: {}",
+            history[1]
+        );
+        assert!(
+            *history.last().unwrap_or(&0.0) <= FSRS_MAX_STABILITY,
+            "stability must remain bounded by FSRS_MAX_STABILITY"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -227,5 +320,22 @@ mod tests {
         }
         let d = update_difficulty_on_recall(f32::NAN, f32::NAN);
         assert!(d.is_finite() && (1.0..=10.0).contains(&d));
+    }
+
+    #[test]
+    fn stability_to_bp_and_difficulty_tier_delegate_to_cerebro_math_bounds() {
+        assert_eq!(stability_to_bp(0.0), FSRS_MIN_STABILITY_BP);
+        assert_eq!(stability_to_bp(-5.0), FSRS_MIN_STABILITY_BP);
+        assert_eq!(stability_to_bp(f32::NAN), FSRS_MIN_STABILITY_BP);
+        assert_eq!(stability_to_bp(1.0), 100);
+        assert_eq!(stability_to_bp(14.54), 1454);
+        assert_eq!(stability_to_bp(999.0), FSRS_MAX_STABILITY_BP);
+        assert_eq!(stability_to_bp(f32::INFINITY), FSRS_MIN_STABILITY_BP);
+
+        assert_eq!(difficulty_tier(-3.0), FSRS_MIN_DIFFICULTY);
+        assert_eq!(difficulty_tier(0.0), FSRS_MIN_DIFFICULTY);
+        assert_eq!(difficulty_tier(4.712), 5);
+        assert_eq!(difficulty_tier(50.0), FSRS_MAX_DIFFICULTY);
+        assert_eq!(difficulty_tier(f32::NAN), 5);
     }
 }

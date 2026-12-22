@@ -1,0 +1,10 @@
+[package]
+name        = "cerebro-math"
+description = "Zero-dependency Pure Safe Rust formal-verification math and invariant core for CerebroCortex-RS"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

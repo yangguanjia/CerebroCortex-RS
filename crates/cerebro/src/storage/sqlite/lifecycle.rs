@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::params;
 
-use super::{row::enum_to_str, SqliteStore};
+use super::{SqliteStore, row::enum_to_str};
 use crate::models::MemoryNode;
 
 impl SqliteStore {
@@ -33,7 +35,7 @@ impl SqliteStore {
     }
 
     pub async fn max_audit_id(&self) -> Result<i64> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let id: Option<i64> = conn.query_row("SELECT MAX(id) FROM audit_log", [], |r| r.get(0))?;
         Ok(id.unwrap_or(0))
     }
@@ -43,7 +45,7 @@ impl SqliteStore {
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, timestamp, agent_id, action, memory_id, details \
              FROM audit_log WHERE id > ?1 ORDER BY id ASC LIMIT ?2",
@@ -72,7 +74,7 @@ impl SqliteStore {
         action_filter: Option<&str>,
         since: Option<&str>,
     ) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let row_to_entry = |r: &rusqlite::Row<'_>| -> rusqlite::Result<serde_json::Value> {
             Ok(serde_json::json!({
                 "id":        r.get::<_, i64>(0)?,
@@ -120,7 +122,7 @@ impl SqliteStore {
     }
 
     pub async fn audit_summary(&self) -> Result<serde_json::Value> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
         let mut stmt = conn.prepare(
             "SELECT action, COUNT(*) FROM audit_log GROUP BY action ORDER BY COUNT(*) DESC",
@@ -234,7 +236,7 @@ impl SqliteStore {
         memory_id: &str,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let limit_val = limit as i64;
         let mut stmt = conn.prepare(
             "SELECT id, memory_id, content, tags_json, salience, visibility, \
@@ -283,7 +285,7 @@ impl SqliteStore {
     }
 
     pub async fn get_version_raw(&self, version_id: i64) -> Result<Option<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let result = conn.query_row(
             "SELECT id, memory_id, content, tags_json, salience, visibility, \
                     edited_by, edited_at, change_note \
@@ -369,7 +371,7 @@ impl SqliteStore {
     }
 
     pub async fn get_last_dream_report(&self) -> Result<Option<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let result = conn.query_row(
             "SELECT id, agent_id, started_at, ended_at, phases, metadata \
              FROM dream_reports ORDER BY started_at DESC LIMIT 1",
@@ -406,7 +408,7 @@ impl SqliteStore {
     }
 
     pub async fn list_dream_reports(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, agent_id, started_at, ended_at, phases, metadata \
              FROM dream_reports ORDER BY started_at DESC LIMIT ?1",

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 
 use anyhow::Result;
@@ -10,7 +12,7 @@ use crate::types::MemoryId;
 impl SqliteStore {
     /// Every live memory's stored text embedding, decoded — the projection input.
     pub async fn list_embeddings(&self) -> Result<Vec<(MemoryId, Vec<f32>)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, embedding FROM memories \
              WHERE embedding IS NOT NULL AND deleted_at IS NULL",
@@ -28,7 +30,7 @@ impl SqliteStore {
 
     /// Count of live embedded memories — the layout-staleness denominator.
     pub async fn count_embedded(&self) -> Result<usize> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let n: i64 = conn.query_row(
             "SELECT COUNT(*) FROM memories \
              WHERE embedding IS NOT NULL AND deleted_at IS NULL",
@@ -40,7 +42,7 @@ impl SqliteStore {
 
     /// IDs of embedded live memories — the graph export's per-node `embedded` flag.
     pub async fn list_embedded_ids(&self) -> Result<HashSet<String>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id FROM memories WHERE embedding IS NOT NULL AND deleted_at IS NULL",
         )?;
@@ -77,7 +79,7 @@ impl SqliteStore {
     /// Cached 2D layout filtered to currently live memories (`M-15`), plus its
     /// `computed_at` timestamp (`None` when empty).
     pub async fn get_layout(&self) -> Result<(Vec<(MemoryId, f32, f32)>, Option<String>)> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT gl.memory_id, gl.x, gl.y, gl.computed_at \
              FROM graph_layout gl \

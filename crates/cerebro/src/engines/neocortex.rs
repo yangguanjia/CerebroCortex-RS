@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 //! `SchemaEngine` — neocortex (`PF-01` / `M-01`).
 //!
 //! Manages schematic memories (abstract principles and distilled skills), recording
 //! `metadata.derived_from` provenance and `LinkType::DerivedFrom` graph edges.
 
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     cortex::CerebroCortex,
@@ -31,10 +33,10 @@ impl SchemaEngine {
     pub fn get_tag_int(tags: &[String], prefix: &str, default: i64) -> i64 {
         let key = format!("{prefix}:");
         for tag in tags {
-            if let Some(rest) = tag.strip_prefix(&key) {
-                if let Ok(n) = rest.parse::<i64>() {
-                    return n;
-                }
+            if let Some(rest) = tag.strip_prefix(&key)
+                && let Ok(n) = rest.parse::<i64>()
+            {
+                return n;
             }
         }
         default

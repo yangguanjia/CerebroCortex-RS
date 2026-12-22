@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{models::MemoryNode, types::EmotionalValence};
 
 const POSITIVE_MARKERS: &[&str] = &[
@@ -121,8 +123,19 @@ impl AffectEngine {
     /// Apply emotional analysis to a memory node.
     ///
     /// Updates valence, arousal (taking the higher value), and salience.
+    /// Multilingual guard (Wave 0): if the content contains non-ASCII/CJK text
+    /// and English lexical markers had zero hits (`Neutral` with baseline
+    /// `0.3` arousal and `0.0` salience adjustment), leave `emotional_valence`
+    /// unset (`None`) rather than forcing false-positive Neutral emotion links.
     pub fn apply_emotion(&self, mut node: MemoryNode) -> MemoryNode {
         let (valence, arousal, salience_adj) = self.analyze_emotion(&node.content);
+        let non_ascii_zero_hit = !node.content.is_ascii()
+            && valence == EmotionalValence::Neutral
+            && salience_adj == 0.0
+            && (arousal - 0.3).abs() < 1e-6;
+        if non_ascii_zero_hit {
+            return node;
+        }
         node.emotional_valence = Some(valence);
         node.emotional_intensity = node.emotional_intensity.max(arousal);
         node.salience = (node.salience + salience_adj).clamp(0.1, 1.0);
@@ -212,5 +225,16 @@ mod tests {
             "salience should increase for positive content"
         );
         assert!(updated.emotional_intensity > 0.0);
+    }
+
+    #[test]
+    fn apply_emotion_does_not_force_neutral_on_cjk_zero_hit() {
+        let node = MemoryNode::new("记忆系统向量索引性能优化分析记录", MemoryType::Semantic);
+        let updated = engine().apply_emotion(node);
+        assert!(
+            updated.emotional_valence.is_none(),
+            "CJK zero-hit text must not be forced into Neutral valence"
+        );
+        assert_eq!(updated.emotional_intensity, 0.0);
     }
 }

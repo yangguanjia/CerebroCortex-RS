@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -123,17 +125,17 @@ pub(super) fn ensure_fts_triggers(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(ddl) = ai_sql {
-        if !ddl.to_ascii_lowercase().contains("deleted_at is null") {
-            conn.execute_batch(
-                "DROP TRIGGER IF EXISTS memories_ai;
-                 CREATE TRIGGER memories_ai AFTER INSERT ON memories
-                 WHEN new.deleted_at IS NULL BEGIN
-                     INSERT INTO memories_fts(rowid, id, content, tags)
-                     VALUES (new.rowid, new.id, new.content, new.tags);
-                 END;",
-            )?;
-        }
+    if let Some(ddl) = ai_sql
+        && !ddl.to_ascii_lowercase().contains("deleted_at is null")
+    {
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS memories_ai;
+             CREATE TRIGGER memories_ai AFTER INSERT ON memories
+             WHEN new.deleted_at IS NULL BEGIN
+                 INSERT INTO memories_fts(rowid, id, content, tags)
+                 VALUES (new.rowid, new.id, new.content, new.tags);
+             END;",
+        )?;
     }
     Ok(())
 }
@@ -154,90 +156,96 @@ pub(super) fn ensure_episodes_consolidated_column(conn: &Connection) -> Result<(
     Ok(())
 }
 
-/// Ensure `memory_vectors` uses `distance_metric=cosine` (`C-01`).
-///
-/// Legacy databases created `vec0(embedding float[384])` without `distance_metric=cosine`,
-/// causing `sqlite-vec` to return Euclidean L2 distance while `VectorStore` interpreted
-/// `1.0 - distance` as cosine similarity. When an existing `memory_vectors` DDL lacks
-/// `distance_metric=cosine`, this drops and recreates the virtual table and repopulates it
-/// from `memories.embedding` (only live 384-dim `1536`-byte blobs).
-pub(super) fn ensure_cosine_vec0(conn: &mut Connection) -> bool {
-    let existing_ddl: Option<String> = conn
+/// Best-effort cleanup of the legacy `memory_vectors` table left behind by pre-Wave0
+/// `sqlite-vec` databases. Never touches `memories.embedding` (the single source of truth),
+/// and ignores errors when an old `vec0` virtual table cannot be dropped without the extension.
+pub(super) fn drop_legacy_vec0_table(conn: &Connection) {
+    let exists: bool = conn
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE type='table' AND name='memory_vectors'",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='memory_vectors'",
             [],
-            |r| r.get(0),
+            |r| r.get::<_, i64>(0),
         )
-        .optional()
-        .unwrap_or(None);
-
-    match existing_ddl {
-        Some(ddl) if ddl.to_ascii_lowercase().contains("distance_metric=cosine") => {
-            tracing::info!("sqlite-vec loaded — cosine vector search enabled");
-            true
-        }
-        Some(_) => {
-            let rebuild = (|| -> Result<usize> {
-                let tx = conn.transaction()?;
-                tx.execute_batch(
-                    "DROP TABLE IF EXISTS memory_vectors;
-                     CREATE VIRTUAL TABLE memory_vectors \
-                         USING vec0(embedding float[384] distance_metric=cosine);",
-                )?;
-                let n = tx.execute(
-                    "INSERT INTO memory_vectors(rowid, embedding) \
-                     SELECT rowid, embedding FROM memories \
-                     WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) = 1536",
-                    [],
-                )?;
-                tx.commit()?;
-                Ok(n)
-            })();
-            match rebuild {
-                Ok(n) => {
-                    tracing::info!(
-                        "upgraded memory_vectors vec0 index from L2 to distance_metric=cosine ({n} vectors re-indexed)"
-                    );
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "vec0 cosine upgrade failed ({e}) — falling back to FTS5 keyword search"
-                    );
-                    false
-                }
-            }
-        }
-        None => {
-            let init = (|| -> Result<usize> {
-                let tx = conn.transaction()?;
-                tx.execute_batch(
-                    "CREATE VIRTUAL TABLE IF NOT EXISTS memory_vectors \
-                         USING vec0(embedding float[384] distance_metric=cosine);",
-                )?;
-                let n = tx.execute(
-                    "INSERT INTO memory_vectors(rowid, embedding) \
-                     SELECT rowid, embedding FROM memories \
-                     WHERE deleted_at IS NULL AND embedding IS NOT NULL AND length(embedding) = 1536",
-                    [],
-                )?;
-                tx.commit()?;
-                Ok(n)
-            })();
-            match init {
-                Ok(_) => {
-                    tracing::info!("sqlite-vec loaded — cosine vector search enabled");
-                    true
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "vec0 table init failed ({e}) — falling back to FTS5 keyword search"
-                    );
-                    false
-                }
-            }
+        .unwrap_or(0)
+        > 0;
+    if exists {
+        if let Err(e) = conn.execute_batch("DROP TABLE IF EXISTS memory_vectors;") {
+            tracing::debug!(
+                "legacy memory_vectors table could not be dropped without vec0 module (harmless): {e}"
+            );
+        } else {
+            tracing::info!("dropped legacy memory_vectors table (superseded by PureVecIndex)");
         }
     }
+}
+
+/// Idempotently add Wave 1 bi-temporal columns (`valid_from`, `valid_to`, `superseded_by`)
+/// to `memories` and create the three HOPE tables (`latent_state`, `fast_matrix`, `clock_state`).
+pub(super) fn ensure_wave1_bitemporal_and_hope_tables(conn: &Connection) -> Result<()> {
+    for col in ["valid_from", "valid_to", "superseded_by"] {
+        let has_col: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name=?1)",
+            [col],
+            |r| r.get(0),
+        )?;
+        if !has_col {
+            conn.execute_batch(&format!("ALTER TABLE memories ADD COLUMN {col} TEXT;"))?;
+            tracing::info!("added memories.{col} bi-temporal column");
+        }
+    }
+
+    conn.execute_batch(
+        "UPDATE memories SET valid_from = created_at WHERE valid_from IS NULL;
+         CREATE INDEX IF NOT EXISTS idx_memories_superseded ON memories(superseded_by);
+         CREATE INDEX IF NOT EXISTS idx_memories_valid_to   ON memories(valid_to);
+
+         CREATE TABLE IF NOT EXISTS latent_state (
+             memory_id      TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+             proj_version   INTEGER NOT NULL DEFAULT 0,
+             vec_128        BLOB,
+             novelty_score  REAL NOT NULL,
+             pe_score       REAL,
+             quadrant       TEXT NOT NULL,
+             prev_mem_id    TEXT,
+             track_type     TEXT NOT NULL,
+             branch_status  TEXT NOT NULL DEFAULT 'committed',
+             created_at     TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_latent_track ON latent_state(track_type, created_at);
+
+         CREATE TABLE IF NOT EXISTS fast_matrix (
+             agent_id       TEXT PRIMARY KEY,
+             embed_model_id TEXT NOT NULL,
+             proj_version   INTEGER NOT NULL DEFAULT 0,
+             matrix_blob    BLOB NOT NULL,
+             momentum_blob  BLOB NOT NULL,
+             step_count     INTEGER NOT NULL DEFAULT 0,
+             energy_norm    REAL NOT NULL DEFAULT 0.0,
+             updated_at     TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS clock_state (
+             agent_id              TEXT PRIMARY KEY,
+             active_embed_model_id TEXT NOT NULL,
+             embed_dim             INTEGER NOT NULL DEFAULT 384,
+             clock_json            TEXT NOT NULL,
+             last_sleep_at         TEXT,
+             updated_at            TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS fork_branches (
+             branch_id            TEXT PRIMARY KEY,
+             parent_memory_id     TEXT NOT NULL,
+             condition_label      TEXT NOT NULL,
+             predicted_z128       BLOB NOT NULL,
+             expected_value_score REAL NOT NULL,
+             status               TEXT NOT NULL DEFAULT 'hypothesis',
+             created_at           TEXT NOT NULL,
+             ttl_expires_at       TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_fork_status_ttl ON fork_branches(status, ttl_expires_at);",
+    )?;
+    Ok(())
 }
 
 pub(super) fn migrate_from_python(conn: &mut Connection) -> Result<()> {
@@ -497,7 +505,10 @@ CREATE TABLE IF NOT EXISTS memories (
     fsrs_last_review    TEXT,
     metadata            TEXT NOT NULL DEFAULT 'null',
     embedding           BLOB,
-    deleted_at          TEXT
+    deleted_at          TEXT,
+    valid_from          TEXT,
+    valid_to            TEXT,
+    superseded_by       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS links (

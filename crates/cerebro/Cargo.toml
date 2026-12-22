@@ -3,7 +3,7 @@ name        = "cerebro"
 description = "CerebroCortex cognitive engine — pure Rust library"
 version.workspace = true
 authors.workspace = true
-edition     = "2021"
+edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
@@ -12,11 +12,12 @@ default    = ["embeddings"]
 embeddings = ["dep:fastembed"]
 
 [dependencies]
+cerebro-math        = { path = "../cerebro-math" }
 tokio.workspace     = true
 serde.workspace     = true
 serde_json.workspace = true
 rusqlite.workspace  = true
-sqlite-vec.workspace = true
+arc-swap.workspace  = true
 petgraph.workspace  = true
 fastembed           = { workspace = true, optional = true }
 reqwest.workspace   = true
@@ -25,6 +26,7 @@ lopdf.workspace     = true
 uuid.workspace      = true
 chrono.workspace    = true
 anyhow.workspace    = true
+thiserror.workspace = true
 tracing.workspace   = true
 rand.workspace      = true
 dirs-next.workspace = true
@@ -33,6 +35,7 @@ dirs-next.workspace = true
 tokio    = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 criterion = { workspace = true }
+proptest  = { workspace = true }
 
 [[bench]]
 name    = "activation_bench"

@@ -2,19 +2,15 @@
 name        = "cerebro-cli"
 description = "CerebroCortex command-line interface"
 version.workspace = true
-edition     = "2021"
+edition.workspace = true
 license.workspace = true
 
 [[bin]]
 name = "cerebro"
 path = "src/main.rs"
 
-[features]
-default    = ["embeddings"]
-embeddings = ["cerebro/embeddings"]
-
 [dependencies]
-cerebro          = { path = "../cerebro", default-features = false }
+cerebro          = { path = "../cerebro" }
 tokio.workspace  = true
 clap.workspace   = true
 serde.workspace  = true

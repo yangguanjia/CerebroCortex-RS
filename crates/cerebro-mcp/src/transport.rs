@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::Value;
 use tokio::io::{
-    stdin, stdout, AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader,
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, stdin, stdout,
 };
 
 /// Hard cap on one newline-delimited frame (CB-029). Generous — frames carry

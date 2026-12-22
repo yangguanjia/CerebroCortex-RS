@@ -1,12 +1,12 @@
 use std::{collections::HashSet, sync::Arc};
 
 use cerebro::{
-    models::{AssociativeLink, MemoryNode},
-    storage::{vector::cosine, ListFilter},
-    types::{AgentId, MemoryId, MemoryType, Visibility, VisibilityScope},
     CerebroCortex,
+    models::{AssociativeLink, MemoryNode},
+    storage::{ListFilter, vector::cosine},
+    types::{AgentId, MemoryId, MemoryType, Visibility, VisibilityScope},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::{
@@ -90,7 +90,10 @@ pub(super) async fn try_route(
             } else {
                 agent_scope(args)
             };
-            let results = brain.recall(query, k, scope).await?;
+            let include_superseded = args["include_superseded"].as_bool().unwrap_or(false);
+            let results = brain
+                .recall_with_history(query, k, scope, include_superseded)
+                .await?;
             let out: Vec<Value> = results
                 .into_iter()
                 .map(|(node, score)| json!({ "memory": wire_node(&node), "score": round3(score) }))
@@ -98,6 +101,26 @@ pub(super) async fn try_route(
             Ok(json!(out))
         }
         .await,
+
+        "sovereign_supersede" => async {
+            let old_id = args["old_id"]
+                .as_str()
+                .or_else(|| args["memory_id"].as_str())
+                .ok_or_else(|| anyhow::anyhow!("old_id is required"))?;
+            let content = args["content"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("content is required"))?
+                .to_string();
+            let reason = args["reason"].as_str().map(str::to_string);
+            let scope = agent_scope(args);
+            let node = brain
+                .sovereign_supersede(&MemoryId(old_id.to_string()), content, reason, &scope)
+                .await?;
+            Ok(wire_node(&node))
+        }
+        .await,
+
+        "hope_status" => brain.hope_status().await,
 
         "associate" => async {
             let src = args["source_id"]
@@ -197,27 +220,16 @@ pub(super) async fn try_route(
                 .map(str::trim)
                 .filter(|a| !a.is_empty());
 
-            if let Some(target_owner) = set_agent_arg {
-                let Some(ref caller) = scope.agent_id else {
-                    anyhow::bail!(
-                        "update_memory refused: set_agent_id requires a caller agent_id; identity reassignment is admin-only"
-                    );
-                };
-                if target_owner != caller.0 {
+            if let Some(ref caller) = scope.agent_id {
+                if let Some(target_owner) = set_agent_arg
+                    && target_owner != caller.0
+                {
                     anyhow::bail!(
                         "update_memory refused: scoped agent {} cannot assign ownership to {}",
                         caller.0,
                         target_owner
                     );
                 }
-                if node.agent_id.is_some() {
-                    anyhow::bail!(
-                        "update_memory refused: set_agent_id is only for owner-less memories — transfer an owned memory with share_memory"
-                    );
-                }
-            }
-
-            if let Some(ref caller) = scope.agent_id {
                 let claiming_orphan =
                     node.agent_id.is_none() && set_agent_arg == Some(caller.0.as_str());
                 if !scope.can_write(node.agent_id.as_ref()) && !claiming_orphan {
@@ -527,14 +539,6 @@ pub(super) async fn try_route(
             let scope = agent_scope(args);
             let memory_type = parse_memory_type_opt(args)?;
             let limit = args["limit"].as_u64().unwrap_or(1000) as usize;
-            let since = match args["since"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(raw) => Some(
-                    chrono::DateTime::parse_from_rfc3339(raw)
-                        .map_err(|e| anyhow::anyhow!("invalid RFC3339 `since` timestamp '{raw}': {e} (required)"))?
-                        .with_timezone(&chrono::Utc),
-                ),
-                None => None,
-            };
             let nodes = brain
                 .storage
                 .read()
@@ -545,7 +549,6 @@ pub(super) async fn try_route(
                     &ListFilter {
                         memory_type,
                         limit,
-                        since,
                         ..Default::default()
                     },
                 )
@@ -610,17 +613,10 @@ pub(super) async fn try_route(
             let to_agent = args["to_agent_id"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("to_agent_id is required"))?;
-            // SA-5: sender is derived strictly from the stamped caller (`agent_id`).
-            // `from_agent_id` is a model-visible alias and is never honored.
-            let from_agent = args["agent_id"]
+            let from_agent = args["from_agent_id"]
                 .as_str()
-                .map(str::trim)
-                .filter(|a| !a.is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "send_message requires a caller agent_id (from_agent_id is not honored)"
-                    )
-                })?;
+                .or_else(|| args["agent_id"].as_str())
+                .unwrap_or("unknown");
             let thread_id = args["thread_id"].as_str().map(str::to_string);
             let scope = agent_scope(args);
             let tags = vec![

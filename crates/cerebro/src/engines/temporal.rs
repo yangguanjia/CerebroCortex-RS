@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use crate::models::MemoryNode;
@@ -43,6 +45,13 @@ impl SemanticEngine {
                 let bigram = format!("{} {}", a.to_lowercase(), b.to_lowercase());
                 *freq.entry(bigram).or_insert(0) += 2;
             }
+        }
+
+        // Multilingual / CJK character bigrams so non-ASCII text is not forced
+        // into `concepts = []` when English tokenization yields zero hits.
+        let cjk_runs = extract_cjk_bigrams(content);
+        for bg in cjk_runs {
+            *freq.entry(bg).or_insert(0) += 1;
         }
 
         let mut sorted: Vec<(String, u32)> = freq.into_iter().collect();
@@ -106,6 +115,32 @@ fn tokenize_words(lower: &str) -> Vec<String> {
         words.push(lower[s..].to_string());
     }
     words
+}
+
+/// Extract overlapping 2-character CJK bigrams from contiguous CJK ideograph runs.
+fn extract_cjk_bigrams(text: &str) -> Vec<String> {
+    let is_cjk = |c: char| {
+        matches!(
+            c as u32,
+            0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0x3040..=0x30FF | 0xAC00..=0xD7AF
+        )
+    };
+    let mut out = Vec::new();
+    let mut run: Vec<char> = Vec::new();
+    for ch in text.chars() {
+        if is_cjk(ch) {
+            run.push(ch);
+        } else {
+            for w in run.windows(2) {
+                out.push(w.iter().collect());
+            }
+            run.clear();
+        }
+    }
+    for w in run.windows(2) {
+        out.push(w.iter().collect());
+    }
+    out
 }
 
 /// Strip trailing non-alphanumeric characters (punctuation after words).
@@ -312,5 +347,15 @@ mod tests {
         let concepts = enriched.metadata["concepts"].as_array().unwrap();
         // Should still be the original ["already", "set"]
         assert_eq!(concepts.len(), 2);
+    }
+
+    #[test]
+    fn extract_concepts_handles_cjk_multilingual_text() {
+        let concepts = engine().extract_concepts("记忆系统向量索引与记忆优化分析", 10);
+        assert!(
+            !concepts.is_empty(),
+            "CJK text must extract concepts rather than forcing empty list"
+        );
+        assert!(concepts.contains(&"记忆".to_string()));
     }
 }

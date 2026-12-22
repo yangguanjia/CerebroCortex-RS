@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure, Result};
+use anyhow::{Result, bail, ensure};
 
 pub const CJEP_MAGIC: [u8; 4] = *b"CJEP";
 pub const CJEP_HEADER_BYTES: usize = 32;

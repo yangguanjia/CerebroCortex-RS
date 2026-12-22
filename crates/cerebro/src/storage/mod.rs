@@ -1,10 +1,16 @@
+#![forbid(unsafe_code)]
+
 use std::collections::{HashMap, HashSet};
 
+pub mod embedder;
 pub mod graph;
 pub mod sqlite;
+pub mod vec_index;
 pub mod vector;
 
+pub use embedder::EmbedderHandle;
 pub use sqlite::{ListFilter, SqliteStore, WakingLtpUpdate};
+pub use vec_index::PureVecIndex;
 pub use vector::VectorStore;
 
 /// StorageCoordinator owns all three storage backends and keeps them in sync.
@@ -79,6 +85,7 @@ impl StorageCoordinator {
         }
         self.jepa_step_counts = latest_jepa;
         self.graph = graph::GraphStore::from_snapshot(ids, links);
+        let _ = self.sqlite.hydrate_vec_index().await?;
         self.graph_data_version = snap_version;
         tracing::debug!(
             "graph + jepa watermarks synced after foreign commit (data_version {snap_version})"

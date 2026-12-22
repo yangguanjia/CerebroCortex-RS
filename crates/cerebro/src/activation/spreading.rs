@@ -1,7 +1,9 @@
-use std::collections::{HashMap, HashSet};
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use petgraph::{graph::NodeIndex, visit::EdgeRef, Direction, Graph};
+use petgraph::{Direction, Graph, graph::NodeIndex, visit::EdgeRef};
 
 use crate::{
     config::{
@@ -53,14 +55,14 @@ fn decayed_link_weight(link: &AssociativeLink, now: DateTime<Utc>, halflife_days
 pub fn reachable_frontier(
     graph: &Graph<MemoryId, AssociativeLink>,
     seeds: &[(NodeIndex, f32)],
-) -> HashSet<NodeIndex> {
-    let mut reached: HashSet<NodeIndex> = seeds.iter().map(|&(n, _)| n).collect();
-    let mut frontier: HashSet<NodeIndex> = reached.clone();
+) -> BTreeSet<NodeIndex> {
+    let mut reached: BTreeSet<NodeIndex> = seeds.iter().map(|&(n, _)| n).collect();
+    let mut frontier: BTreeSet<NodeIndex> = reached.clone();
     for _hop in 0..SPREADING_MAX_HOPS {
         if frontier.is_empty() {
             break;
         }
-        let mut next: HashSet<NodeIndex> = HashSet::new();
+        let mut next: BTreeSet<NodeIndex> = BTreeSet::new();
         for &node in &frontier {
             for dir in [Direction::Outgoing, Direction::Incoming] {
                 for edge in graph.edges_directed(node, dir) {
@@ -188,7 +190,7 @@ pub fn spread_events(
         activated.insert(node, weight);
     }
 
-    let mut frontier: HashSet<NodeIndex> = activated.keys().copied().collect();
+    let mut frontier: BTreeSet<NodeIndex> = activated.keys().copied().collect();
     let mut events: Vec<TraceEvent> = Vec::new();
 
     for hop in 0..max_hops {
@@ -196,28 +198,32 @@ pub fn spread_events(
             break;
         }
         let hop_decay = decay_per_hop.powi(hop as i32 + 1);
-        let mut next_frontier: HashSet<NodeIndex> = HashSet::new();
+        let mut next_frontier: BTreeSet<NodeIndex> = BTreeSet::new();
 
-        // M-07: sort frontier deterministically (highest activation first, tie-break
-        // on MemoryId) so asymmetric multi-path accumulation never depends on
-        // randomized HashSet SipHash iteration order.
+        // Deterministic frontier ordering: highest activation DESC, tie-break
+        // on node.index() ASC (zero SipHash randomness).
         let mut ordered_frontier: Vec<NodeIndex> = frontier.into_iter().collect();
         ordered_frontier.sort_by(|&a, &b| {
             let act_a = activated.get(&a).copied().unwrap_or(0.0);
             let act_b = activated.get(&b).copied().unwrap_or(0.0);
             act_b
                 .total_cmp(&act_a)
-                .then_with(|| graph[a].0.cmp(&graph[b].0))
                 .then_with(|| a.index().cmp(&b.index()))
         });
 
-        'frontier: for node in ordered_frontier {
+        let remaining_budget = max_new.saturating_sub(new_count);
+        let mut hop_new_activations: HashMap<NodeIndex, f32> = HashMap::new();
+        let mut hop_new_events: Vec<TraceEvent> = Vec::new();
+
+        for node in ordered_frontier {
             let source_activation = *activated.get(&node).unwrap_or(&0.0);
             if source_activation < threshold {
                 continue;
             }
 
-            // Undirected neighbours: outgoing + incoming edges.
+            // Undirected neighbours: outgoing + incoming edges, deterministically ordered.
+            let mut edges_sorted: Vec<(NodeIndex, petgraph::graph::EdgeIndex, &AssociativeLink)> =
+                Vec::new();
             for dir in [Direction::Outgoing, Direction::Incoming] {
                 for edge in graph.edges_directed(node, dir) {
                     let neighbor = if edge.source() == node {
@@ -231,39 +237,67 @@ pub fn spread_events(
                     if !visible_nodes.get(&neighbor).copied().unwrap_or(false) {
                         continue;
                     }
+                    edges_sorted.push((neighbor, edge.id(), edge.weight()));
+                }
+            }
+            edges_sorted.sort_by(|a, b| {
+                a.0.index()
+                    .cmp(&b.0.index())
+                    .then_with(|| a.1.index().cmp(&b.1.index()))
+            });
 
-                    let link = edge.weight();
-                    let type_weight = link.link_type.activation_weight();
-                    let decayed_weight = decayed_link_weight(link, now, halflife);
-                    let spread_amt = source_activation * decayed_weight * type_weight * hop_decay;
+            for (neighbor, edge_id, link) in edges_sorted {
+                let type_weight = link.link_type.activation_weight();
+                let decayed_weight = decayed_link_weight(link, now, halflife);
+                let spread_amt = source_activation * decayed_weight * type_weight * hop_decay;
 
-                    if spread_amt < threshold {
-                        continue;
-                    }
-                    events.push(TraceEvent {
-                        hop: hop + 1,
-                        source: node,
-                        target: neighbor,
-                        edge: edge.id(),
-                        amount: spread_amt,
-                    });
+                if spread_amt < threshold {
+                    continue;
+                }
+                let ev = TraceEvent {
+                    hop: hop + 1,
+                    source: node,
+                    target: neighbor,
+                    edge: edge_id,
+                    amount: spread_amt,
+                };
 
-                    match activated.get(&neighbor).copied() {
+                if let Some(existing) = activated.get(&neighbor).copied() {
+                    // Sublinear: diminishing returns for already-activated.
+                    activated.insert(neighbor, existing.max(existing + spread_amt * 0.5));
+                    events.push(ev);
+                } else {
+                    match hop_new_activations.get(&neighbor).copied() {
                         Some(existing) => {
-                            // Sublinear: diminishing returns for already-activated.
-                            activated.insert(neighbor, existing.max(existing + spread_amt * 0.5));
+                            hop_new_activations
+                                .insert(neighbor, existing.max(existing + spread_amt * 0.5));
                         }
                         None => {
-                            activated.insert(neighbor, spread_amt);
-                            next_frontier.insert(neighbor);
-                            new_count += 1;
+                            hop_new_activations.insert(neighbor, spread_amt);
                         }
                     }
-
-                    if new_count >= max_new {
-                        break 'frontier;
-                    }
+                    hop_new_events.push(ev);
                 }
+            }
+        }
+
+        // Deterministic truncation at `SPREADING_MAX_ACTIVATED`:
+        // rank newly reached nodes by `(activation DESC, node.index() ASC)`.
+        let mut ranked_new: Vec<(NodeIndex, f32)> = hop_new_activations.into_iter().collect();
+        ranked_new.sort_by(|&(na, aa), &(nb, ab)| {
+            ab.total_cmp(&aa).then_with(|| na.index().cmp(&nb.index()))
+        });
+        ranked_new.truncate(remaining_budget);
+
+        let kept: BTreeSet<NodeIndex> = ranked_new.iter().map(|&(n, _)| n).collect();
+        for (n, act) in ranked_new {
+            activated.insert(n, act);
+            next_frontier.insert(n);
+            new_count += 1;
+        }
+        for ev in hop_new_events {
+            if kept.contains(&ev.target) {
+                events.push(ev);
             }
         }
 
@@ -470,6 +504,67 @@ mod tests {
         for _ in 0..32 {
             let (again, _) = spread_events(&g, &seeds, &visible);
             assert_eq!(baseline[&t].to_bits(), again[&t].to_bits());
+        }
+    }
+
+    #[test]
+    fn truncation_at_max_activated_is_deterministic_by_score_desc_node_asc() {
+        let mut g: Graph<MemoryId, AssociativeLink> = Graph::new();
+        let seed = g.add_node(MemoryId("seed".into()));
+        let total_neighbors = SPREADING_MAX_ACTIVATED + 20;
+        let mut visible: HashMap<NodeIndex, bool> = HashMap::new();
+        visible.insert(seed, true);
+        let mut neighbors = Vec::new();
+        for i in 0..total_neighbors {
+            let n = g.add_node(MemoryId(format!("n{i}")));
+            visible.insert(n, true);
+            // Give the last 20 neighbors higher weight (0.9) than the first 50 (0.5),
+            // so truncation MUST keep all 20 high-weight nodes + lowest-index 30 of the 0.5 nodes.
+            let w = if i >= SPREADING_MAX_ACTIVATED {
+                0.9
+            } else {
+                0.5
+            };
+            g.add_edge(
+                seed,
+                n,
+                AssociativeLink::new(
+                    MemoryId("seed".into()),
+                    MemoryId(format!("n{i}")),
+                    LinkType::Semantic,
+                    w,
+                ),
+            );
+            neighbors.push(n);
+        }
+
+        let (baseline, _) = spread_events(&g, &[(seed, 1.0)], &visible);
+        assert_eq!(baseline.len(), 1 + SPREADING_MAX_ACTIVATED);
+        for &n in &neighbors[SPREADING_MAX_ACTIVATED..] {
+            assert!(
+                baseline.contains_key(&n),
+                "high-weight neighbor {n:?} must survive truncation"
+            );
+        }
+        // Lowest-index 30 of the 0.5-weight tier survive; the remaining 20 are deterministically dropped.
+        for &n in &neighbors[..30] {
+            assert!(
+                baseline.contains_key(&n),
+                "tie-break lowest-index {n:?} must survive"
+            );
+        }
+        for &n in &neighbors[30..SPREADING_MAX_ACTIVATED] {
+            assert!(
+                !baseline.contains_key(&n),
+                "higher-index tie {n:?} must be truncated"
+            );
+        }
+        for _ in 0..16 {
+            let (again, _) = spread_events(&g, &[(seed, 1.0)], &visible);
+            assert_eq!(baseline.len(), again.len());
+            for (k, v) in &baseline {
+                assert_eq!(again.get(k).map(|x| x.to_bits()), Some(v.to_bits()));
+            }
         }
     }
 }

@@ -1,10 +1,15 @@
 use std::sync::Arc;
 
-use cerebro::{types::MemoryType, CerebroCortex, VisionQuery};
-use serde_json::{json, Value};
+use cerebro::{
+    CerebroCortex, VisionQuery,
+    jepa::HitlDecision,
+    types::{MemoryId, MemoryType},
+};
+use chrono::Utc;
+use serde_json::{Value, json};
 
 use super::{
-    agent_scope, coerce_str_list, parse_memory_type_opt, parse_salience_opt, wire_nodes,
+    agent_scope, coerce_str_list, parse_memory_type_opt, parse_salience_opt, round3, wire_nodes,
     wire_summaries,
 };
 
@@ -300,7 +305,7 @@ pub(super) async fn try_route(
                     (None, None) => {
                         return Err(anyhow::anyhow!(
                             "describe_image: `path` or `b64` is required"
-                        ))
+                        ));
                     }
                 };
 
@@ -388,6 +393,138 @@ pub(super) async fn try_route(
                     .collect();
                 let count = results.len();
                 Ok(json!({ "results": results, "count": count }))
+            }
+            .await
+        }
+
+        // ------------------------------------------------------------------ //
+        // Wave 3: Fork-JEPA, HITL Adjudication & PAM Inward Association
+        // ------------------------------------------------------------------ //
+        "fork_counterfactual" => {
+            async {
+                let parent_memory_id = args["parent_memory_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("parent_memory_id required"))?;
+                let condition_a = args["condition_a"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("condition_a required"))?;
+                let condition_b = args["condition_b"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("condition_b required"))?;
+                let forks = brain
+                    .fork_counterfactual(
+                        &MemoryId(parent_memory_id.to_string()),
+                        condition_a,
+                        condition_b,
+                    )
+                    .await?;
+                let now = Utc::now();
+                let items: Vec<Value> = forks
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "branch_id": b.branch_id,
+                            "parent_memory_id": b.parent_memory_id.0,
+                            "condition_label": b.condition_label,
+                            "expected_value_score": round3(b.expected_value_score),
+                            "status": b.status.as_str(),
+                            "created_at": b.created_at.to_rfc3339(),
+                            "ttl_expires_at": b.ttl_expires_at.to_rfc3339(),
+                            "ttl_remaining_secs": (b.ttl_expires_at - now).num_seconds().max(0),
+                        })
+                    })
+                    .collect();
+                let count = items.len();
+                Ok(json!({ "forks": items, "count": count }))
+            }
+            .await
+        }
+
+        "hitl_adjudicate" => {
+            async {
+                let branch_id = args["branch_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("branch_id required"))?;
+                let decision_str = args["decision"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("decision required (approve|reject|edit)"))?;
+                let decision = match decision_str.to_ascii_lowercase().as_str() {
+                    "approve" => HitlDecision::Approve,
+                    "reject" => HitlDecision::Reject,
+                    "edit" => {
+                        let edited = args["edited_content"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                anyhow::anyhow!("edited_content required when decision is 'edit'")
+                            })?;
+                        HitlDecision::Edit(edited.to_string())
+                    }
+                    other => {
+                        anyhow::bail!("unknown decision '{other}' (expected approve|reject|edit)");
+                    }
+                };
+                let scope = agent_scope(args);
+                let outcome = brain
+                    .adjudicate_fork(branch_id, decision, true, scope)
+                    .await?;
+                let now = Utc::now();
+                let b = &outcome.branch;
+                Ok(json!({
+                    "branch_id": b.branch_id,
+                    "parent_memory_id": b.parent_memory_id.0,
+                    "condition_label": b.condition_label,
+                    "expected_value_score": round3(b.expected_value_score),
+                    "status": b.status.as_str(),
+                    "created_at": b.created_at.to_rfc3339(),
+                    "ttl_expires_at": b.ttl_expires_at.to_rfc3339(),
+                    "ttl_remaining_secs": (b.ttl_expires_at - now).num_seconds().max(0),
+                    "promoted_memory_id": outcome.promoted_memory_id.as_ref().map(|m| m.0.as_str()),
+                }))
+            }
+            .await
+        }
+
+        "inward_associate" => {
+            async {
+                let memory_id = args["memory_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow::anyhow!("memory_id required"))?;
+                let top_k = args["top_k"].as_u64().unwrap_or(5).clamp(1, 50) as usize;
+                let scope = agent_scope(args);
+                let hits = brain
+                    .inward_associate(&MemoryId(memory_id.to_string()), top_k, &scope)
+                    .await?;
+                let analogies: Vec<Value> = hits
+                    .into_iter()
+                    .map(|h| {
+                        json!({
+                            "memory_id": h.memory_id.0,
+                            "score": round3(h.score),
+                            "content": h.content,
+                            "tags": h.tags,
+                        })
+                    })
+                    .collect();
+                let count = analogies.len();
+                Ok(json!({
+                    "memory_id": memory_id,
+                    "analogies": analogies,
+                    "count": count,
+                }))
             }
             .await
         }

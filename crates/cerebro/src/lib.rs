@@ -1,8 +1,12 @@
+#![forbid(unsafe_code)]
+
 pub mod activation;
 pub mod bootstrap;
 pub mod config;
 pub mod cortex;
 pub mod engines;
+pub mod error;
+pub mod hope;
 pub mod ingest;
 pub mod jepa;
 pub mod llm;
@@ -12,4 +16,5 @@ pub mod types;
 pub mod vision;
 
 pub use cortex::{CerebroCortex, VisionHit, VisionQuery};
+pub use error::{CerebroError, CerebroResult};
 pub use types::*;

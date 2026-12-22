@@ -1,10 +1,12 @@
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::params;
 
 use super::{
-    row::{enum_to_str, row_to_raw_link},
     SqliteStore,
+    row::{enum_to_str, row_to_raw_link},
 };
 use crate::{
     models::AssociativeLink,
@@ -90,7 +92,7 @@ impl SqliteStore {
     }
 
     pub async fn list_links_from(&self, id: &MemoryId) -> Result<Vec<AssociativeLink>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT source_id, target_id, link_type, weight, created_at, last_traversed, traversal_count \
              FROM links WHERE source_id = ?",
@@ -106,7 +108,7 @@ impl SqliteStore {
     /// True if the memory participates in any link whose other endpoint is live,
     /// in either direction.
     pub async fn has_any_live_link(&self, id: &MemoryId) -> Result<bool> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let exists: i64 = conn.query_row(
             "SELECT EXISTS(
                 SELECT 1 FROM links l
@@ -124,7 +126,7 @@ impl SqliteStore {
 
     /// All links whose both endpoints are non-deleted memories.
     pub async fn list_all_links(&self) -> Result<Vec<AssociativeLink>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT l.source_id, l.target_id, l.link_type, l.weight, \
                     l.created_at, l.last_traversed, l.traversal_count \
@@ -141,7 +143,7 @@ impl SqliteStore {
     }
 
     pub async fn has_link_between(&self, a: &MemoryId, b: &MemoryId) -> Result<bool> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM links \
              WHERE (source_id = ?1 AND target_id = ?2) \

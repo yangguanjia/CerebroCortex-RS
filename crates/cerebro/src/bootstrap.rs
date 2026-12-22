@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Read-only, ownership-prioritized CCBS (`cognitive_bootstrap`) priming assembler (`H-13`, `PF-01`, `L4`).
 //!
 //! Closes the `HADRON` `2026-12-19` field findings and Layer-5 IT/PT dual-projection routing (`D16`):
@@ -21,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     config::EMBEDDING_DIM,
@@ -169,7 +171,7 @@ pub async fn assemble_bootstrap(
         cortex
             .trajectory
             .lock()
-            .expect("trajectory mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .peek_context_vector(&scope.agent_id, now, EMBEDDING_DIM)
     } else {
         None
@@ -234,13 +236,13 @@ pub async fn assemble_bootstrap(
             if intent_cands.len() >= 8 {
                 break;
             }
-            if let Some(caller) = caller_id {
-                if n.agent_id.as_ref() != Some(caller) {
-                    if foreign_used >= 1 {
-                        continue;
-                    }
-                    foreign_used += 1;
+            if let Some(caller) = caller_id
+                && n.agent_id.as_ref() != Some(caller)
+            {
+                if foreign_used >= 1 {
+                    continue;
                 }
+                foreign_used += 1;
             }
             emitted_ids.insert(n.id.clone());
             let bullet = format!(
@@ -253,8 +255,8 @@ pub async fn assemble_bootstrap(
 
         // J3 (`RFC-JEPA-03` §2): append up to 2 anticipatory intentions matched via
         // 1-step JEPA trajectory lookahead if not already listed above.
-        if cortex.jepa_config.enabled {
-            if let Ok(anticipated) = cortex
+        if cortex.jepa_config.enabled
+            && let Ok(anticipated) = cortex
                 .prefrontal
                 .find_anticipatory_intentions(
                     cortex,
@@ -264,17 +266,16 @@ pub async fn assemble_bootstrap(
                     &scope,
                 )
                 .await
-            {
-                for (n, sim) in anticipated {
-                    if emitted_ids.insert(n.id.clone()) {
-                        let bullet = format!(
-                            "- (anticipated {:.2}, salience {:.2}) {}",
-                            sim,
-                            n.salience,
-                            truncate_block(&n.content, 240)
-                        );
-                        intent_cands.push((n.id, bullet));
-                    }
+        {
+            for (n, sim) in anticipated {
+                if emitted_ids.insert(n.id.clone()) {
+                    let bullet = format!(
+                        "- (anticipated {:.2}, salience {:.2}) {}",
+                        sim,
+                        n.salience,
+                        truncate_block(&n.content, 240)
+                    );
+                    intent_cands.push((n.id, bullet));
                 }
             }
         }
@@ -308,14 +309,12 @@ pub async fn assemble_bootstrap(
                 if is_undo_snapshot(n) || emitted_ids.contains(&n.id) {
                     return false;
                 }
-                if embeddings_active {
-                    if let Some(caller) = caller_id {
-                        if n.agent_id.as_ref() != Some(caller)
-                            && *raw_sim < FOREIGN_BOOTSTRAP_COSINE_FLOOR
-                        {
-                            return false;
-                        }
-                    }
+                if embeddings_active
+                    && let Some(caller) = caller_id
+                    && n.agent_id.as_ref() != Some(caller)
+                    && *raw_sim < FOREIGN_BOOTSTRAP_COSINE_FLOOR
+                {
+                    return false;
                 }
                 true
             })
@@ -386,58 +385,58 @@ pub async fn assemble_bootstrap(
         // Rank procedures using `cerebellum_v1` + working trajectory when available (`L4`),
         // prioritizing caller-owned procedures (`MSG-004` #4) and demoting `l5_rpe_alert`.
         let mut proc_scores: HashMap<MemoryId, f32> = HashMap::new();
-        if l5_enabled && cortex.jepa_config.enabled && !procedures.is_empty() {
-            if let Some(st) = cortex.jepa_snapshot().ready_cerebellum(4) {
-                let dim = st.predictor.embed_dim;
-                let from_q = cortex
-                    .embed_lockfree(trimmed_query)
+        if l5_enabled
+            && cortex.jepa_config.enabled
+            && !procedures.is_empty()
+            && let Some(st) = cortex.jepa_snapshot().ready_cerebellum(4)
+        {
+            let dim = st.predictor.embed_dim;
+            let from_q = cortex
+                .embed_query_lockfree(trimmed_query)
+                .await
+                .and_then(|v| l2_normalize_checked(&v));
+            let s_ctx = match (from_q, traj_ctx.as_ref()) {
+                (Some(q), Some(t)) if q.len() == dim && t.len() == dim => {
+                    let blended: Vec<f32> = q
+                        .iter()
+                        .zip(t.iter())
+                        .map(|(qi, ti)| 0.6 * qi + 0.4 * ti)
+                        .collect();
+                    l2_normalize_checked(&blended).or(Some(q))
+                }
+                (Some(q), _) if q.len() == dim => Some(q),
+                (_, Some(t)) if t.len() == dim => Some(t.clone()),
+                _ => None,
+            };
+            if let Some(ctx_v) = s_ctx {
+                let cand_ids: Vec<MemoryId> = procedures.iter().map(|n| n.id.clone()).collect();
+                let proc_embs = cortex
+                    .storage
+                    .read()
                     .await
-                    .and_then(|v| l2_normalize_checked(&v));
-                let s_ctx = match (from_q, traj_ctx.as_ref()) {
-                    (Some(q), Some(t)) if q.len() == dim && t.len() == dim => {
-                        let blended: Vec<f32> = q
-                            .iter()
-                            .zip(t.iter())
-                            .map(|(qi, ti)| 0.6 * qi + 0.4 * ti)
-                            .collect();
-                        l2_normalize_checked(&blended).or(Some(q))
-                    }
-                    (Some(q), _) if q.len() == dim => Some(q),
-                    (_, Some(t)) if t.len() == dim => Some(t.clone()),
-                    _ => None,
-                };
-                if let Some(ctx_v) = s_ctx {
-                    let cand_ids: Vec<MemoryId> = procedures.iter().map(|n| n.id.clone()).collect();
-                    let proc_embs = cortex
-                        .storage
-                        .read()
-                        .await
-                        .sqlite
-                        .get_embeddings_by_ids(&cand_ids, dim)
-                        .await?;
-                    for n in &procedures {
-                        if let Some(s_proc) = proc_embs
-                            .get(&n.id)
-                            .and_then(|raw| l2_normalize_checked(raw))
-                        {
-                            let p_win = st.predictor.predict_win_prob(&ctx_v, &s_proc);
-                            let champ = if is_skill_champion(n) { 0.08 } else { 0.0 };
-                            let penalty = if has_l5_rpe_alert(n) { 0.12 } else { 0.0 };
-                            proc_scores.insert(n.id.clone(), p_win + champ - penalty);
-                        }
+                    .sqlite
+                    .get_embeddings_by_ids(&cand_ids, dim)
+                    .await?;
+                for n in &procedures {
+                    if let Some(s_proc) = proc_embs
+                        .get(&n.id)
+                        .and_then(|raw| l2_normalize_checked(raw))
+                    {
+                        let p_win = st.predictor.predict_win_prob(&ctx_v, &s_proc);
+                        let champ = if is_skill_champion(n) { 0.08 } else { 0.0 };
+                        let penalty = if has_l5_rpe_alert(n) { 0.12 } else { 0.0 };
+                        proc_scores.insert(n.id.clone(), p_win + champ - penalty);
                     }
                 }
             }
         }
 
         procedures.sort_by(|a, b| {
-            if l5_enabled {
-                if let Some(caller) = caller_id {
-                    let a_foreign = a.agent_id.as_ref() != Some(caller);
-                    let b_foreign = b.agent_id.as_ref() != Some(caller);
-                    if a_foreign != b_foreign {
-                        return a_foreign.cmp(&b_foreign);
-                    }
+            if l5_enabled && let Some(caller) = caller_id {
+                let a_foreign = a.agent_id.as_ref() != Some(caller);
+                let b_foreign = b.agent_id.as_ref() != Some(caller);
+                if a_foreign != b_foreign {
+                    return a_foreign.cmp(&b_foreign);
                 }
             }
             let fallback = |n: &MemoryNode| -> f32 {

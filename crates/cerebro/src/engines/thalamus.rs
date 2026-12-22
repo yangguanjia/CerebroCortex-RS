@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::{
     models::{MemoryNode, StrengthState},
     types::{AgentId, MemoryLayer, MemoryType, Visibility},
@@ -65,10 +67,10 @@ impl GatingEngine {
         if content.len() > MAX_CONTENT_LENGTH {
             return None;
         }
-        if let Some(s) = salience {
-            if !s.is_finite() {
-                return None;
-            }
+        if let Some(s) = salience
+            && !s.is_finite()
+        {
+            return None;
         }
 
         let resolved_type = memory_type.unwrap_or_else(|| self.classify_type(content));
@@ -180,9 +182,10 @@ impl GatingEngine {
             .count();
         score += (keyword_hits as f32 * 0.1).min(0.3);
 
-        if content.len() > 200 {
+        let char_len = content.chars().count();
+        if char_len > 200 {
             score += 0.1;
-        } else if content.len() < 30 {
+        } else if char_len < 30 {
             score -= 0.1;
         }
 
@@ -190,10 +193,10 @@ impl GatingEngine {
             score += (tags.len() as f32 * 0.05).min(0.15);
         }
 
-        if content.contains('?') {
+        if content.contains('?') || content.contains('？') {
             score += 0.05;
         }
-        if content.contains('!') {
+        if content.contains('!') || content.contains('！') {
             score += 0.05;
         }
 
@@ -276,12 +279,16 @@ mod tests {
 
     #[test]
     fn gate_short_content_returns_none() {
-        assert!(engine()
-            .evaluate_input("too short", None, None, None, None, Visibility::Shared)
-            .is_none());
-        assert!(engine()
-            .evaluate_input("", None, None, None, None, Visibility::Shared)
-            .is_none());
+        assert!(
+            engine()
+                .evaluate_input("too short", None, None, None, None, Visibility::Shared)
+                .is_none()
+        );
+        assert!(
+            engine()
+                .evaluate_input("", None, None, None, None, Visibility::Shared)
+                .is_none()
+        );
     }
 
     #[test]
@@ -301,14 +308,18 @@ mod tests {
     fn gate_oversized_content_returns_none() {
         // CB-029: the upper gate rejects (never truncates) past 64 KiB…
         let big = "x".repeat(64 * 1024 + 1);
-        assert!(engine()
-            .evaluate_input(&big, None, None, None, None, Visibility::Shared)
-            .is_none());
+        assert!(
+            engine()
+                .evaluate_input(&big, None, None, None, None, Visibility::Shared)
+                .is_none()
+        );
         // …while content at the boundary still stores.
         let at_cap = "y".repeat(64 * 1024);
-        assert!(engine()
-            .evaluate_input(&at_cap, None, None, None, None, Visibility::Shared)
-            .is_some());
+        assert!(
+            engine()
+                .evaluate_input(&at_cap, None, None, None, None, Visibility::Shared)
+                .is_some()
+        );
     }
 
     #[test]

@@ -1,8 +1,10 @@
+#![forbid(unsafe_code)]
+
 //! Action-conditioned `CerebellumPredictor` (`cerebellum_v1`, `ARCH_VERSION_CEREBELLUM = 2`, `J-M6`)
 //! and cross-modal `VisionBridgePredictor` (`vision_bridge_v1`, `ARCH_VERSION_VISION_BRIDGE = 3`, `PF-09`).
 
-use anyhow::{bail, ensure, Result};
-use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+use anyhow::{Result, bail, ensure};
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 use super::{
     codec::{decode_cjep, encode_cjep},
@@ -402,19 +404,19 @@ impl VisionBridgePredictor {
             total_loss += (1.0 - dot_sy) * inv_b;
 
             // J-M3: emit exact zero gradient when ||raw||_2 <= 1e-6.
-            if norm > 1e-6 {
-                if let Some(ref mut g) = grads {
-                    // d_loss / d_yhat = -inv_b * sy
-                    // d_loss / d_raw = (d_yhat - yhat * (yhat . d_yhat)) / norm
-                    //                = (-inv_b / norm) * (sy - yhat * dot_sy)
-                    let scale = -inv_b / norm;
-                    for o in 0..self.out_dim {
-                        let d_raw = scale * (sy[o] - yhat[o] * dot_sy);
-                        g[w_len + o] += d_raw;
-                        let g_row = &mut g[o * self.in_dim..(o + 1) * self.in_dim];
-                        for (gw, &xv) in g_row.iter_mut().zip(sx.iter()) {
-                            *gw += d_raw * xv;
-                        }
+            if norm > 1e-6
+                && let Some(ref mut g) = grads
+            {
+                // d_loss / d_yhat = -inv_b * sy
+                // d_loss / d_raw = (d_yhat - yhat * (yhat . d_yhat)) / norm
+                //                = (-inv_b / norm) * (sy - yhat * dot_sy)
+                let scale = -inv_b / norm;
+                for o in 0..self.out_dim {
+                    let d_raw = scale * (sy[o] - yhat[o] * dot_sy);
+                    g[w_len + o] += d_raw;
+                    let g_row = &mut g[o * self.in_dim..(o + 1) * self.in_dim];
+                    for (gw, &xv) in g_row.iter_mut().zip(sx.iter()) {
+                        *gw += d_raw * xv;
                     }
                 }
             }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Unified pure-Rust LLM text-generation client for `DreamEngine` (`D6`, `H-07`).
 //!
 //! Primary providers (`D6`):
@@ -11,8 +13,8 @@
 
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
 
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
@@ -25,10 +27,8 @@ const DEFAULT_OLLAMA_MODEL: &str = "llama3.2";
 const GEMINI_IDLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(180);
 /// Hard wall-clock ceiling for a single Gemini streaming call (`D6`).
 const GEMINI_TOTAL_CEILING: Duration = Duration::from_secs(900);
-/// Standard connect timeout across all HTTP LLM calls (`H-07`).
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Request timeout for non-streaming OpenAI / Anthropic / Ollama calls (`H-07`).
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+/// Default connect / non-SSE request timeout (`Wave 0` hard ceiling for HTTP clients).
+const CLIENT_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LlmProvider {
@@ -191,7 +191,7 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new(provider: LlmProvider) -> Self {
         let http = reqwest::Client::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
+            .connect_timeout(CLIENT_DEFAULT_TIMEOUT)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self { provider, http }
@@ -283,6 +283,7 @@ impl LlmClient {
             let mut resp = self
                 .http
                 .post(&url)
+                .timeout(GEMINI_TOTAL_CEILING)
                 .header("x-goog-api-key", api_key)
                 .header("content-type", "application/json")
                 .json(&body)
@@ -364,7 +365,7 @@ impl LlmClient {
         let mut req = self
             .http
             .post(&url)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(CLIENT_DEFAULT_TIMEOUT)
             .header("content-type", "application/json")
             .json(&body);
         if let Some(k) = api_key {
@@ -413,7 +414,7 @@ impl LlmClient {
         let resp = self
             .http
             .post("https://api.anthropic.com/v1/messages")
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(CLIENT_DEFAULT_TIMEOUT)
             .header("x-api-key", api_key)
             .header("anthropic-version", "2023-06-01")
             .header("content-type", "application/json")
@@ -461,7 +462,7 @@ impl LlmClient {
         let resp = self
             .http
             .post(&url)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(CLIENT_DEFAULT_TIMEOUT)
             .json(&body)
             .send()
             .await
@@ -501,10 +502,10 @@ pub(crate) fn drain_sse_lines(buf: &mut String, flush_eof: bool, out: &mut Strin
     if flush_eof {
         let tail = buf.trim().to_string();
         buf.clear();
-        if !tail.is_empty() {
-            if let Some(fragment) = parse_gemini_sse_data_line(&tail)? {
-                out.push_str(&fragment);
-            }
+        if !tail.is_empty()
+            && let Some(fragment) = parse_gemini_sse_data_line(&tail)?
+        {
+            out.push_str(&fragment);
         }
     }
     Ok(())

@@ -1,14 +1,17 @@
 [workspace]
 members = [
+    "crates/cerebro-math",
     "crates/cerebro",
     "crates/cerebro-mcp",
     "crates/cerebro-api",
     "crates/cerebro-cli",
     "ui-slint",
+    "ui-slint/bindings",
 ]
 # Core MIT-licensed crates build by default; `ui-slint` (`cerebro-ui`) is built
 # explicitly (`-p ui-slint` or `--workspace`) to keep the Slint license boundary clean (D8).
 default-members = [
+    "crates/cerebro-math",
     "crates/cerebro",
     "crates/cerebro-mcp",
     "crates/cerebro-api",
@@ -19,9 +22,9 @@ resolver = "2"
 [workspace.package]
 version     = "0.1.0"
 authors     = ["buckster123"]
-edition     = "2021"
+edition     = "2024"
 license     = "MIT"
-repository  = "https://github.com/buckster123/CerebroCortex-RS"
+repository  = "https://github.com/yangguanjia/CerebroCortex-RS"
 
 [workspace.dependencies]
 # Filesystem dirs
@@ -37,7 +40,8 @@ serde       = { version = "1", features = ["derive"] }
 serde_json  = "1"
 # Storage
 rusqlite    = { version = "0.31", features = ["bundled", "blob"] }
-sqlite-vec  = "0.1"
+# Lock-free Arc snapshots for PureVecIndex
+arc-swap    = "1"
 # Graph
 petgraph    = "0.6"
 # Embeddings (ONNX, no GPU required)
@@ -65,18 +69,20 @@ uuid        = { version = "1", features = ["v4", "serde"] }
 chrono      = { version = "0.4", features = ["serde"] }
 # Error handling
 anyhow      = "1"
+thiserror   = "2"
 # Logging/tracing
 tracing             = "0.1"
 tracing-subscriber  = { version = "0.3", features = ["env-filter"] }
 # Random (ACT-R noise)
 rand        = "0.8"
-# Benchmarking
+# Benchmarking & property testing
 criterion   = { version = "0.5", features = ["html_reports"] }
+proptest    = "1"
 
 
 [profile.release]
 opt-level   = 3
-lto         = "thin"
+lto         = "fat"
 strip       = true
 
 [profile.dev]

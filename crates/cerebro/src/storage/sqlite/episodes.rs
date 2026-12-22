@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 
 use anyhow::Result;
@@ -103,7 +105,7 @@ impl SqliteStore {
     }
 
     pub async fn get_episode_raw(&self, episode_id: &str) -> Result<Option<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let ep = conn.query_row(
             "SELECT id, title, agent_id, thread_id, started_at, ended_at, summary, \
                     memory_ids, metadata, consolidated \
@@ -187,7 +189,7 @@ impl SqliteStore {
         agent_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let limit_val = limit as i64;
         let mut episodes = Vec::new();
         let row_to_ep = |r: &rusqlite::Row<'_>| -> rusqlite::Result<serde_json::Value> {
@@ -233,7 +235,7 @@ impl SqliteStore {
         agent_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let limit_val = limit as i64;
         let mut episodes = Vec::new();
         let row_to_ep = |r: &rusqlite::Row<'_>| -> rusqlite::Result<serde_json::Value> {
@@ -300,7 +302,7 @@ impl SqliteStore {
     /// Ordered, deduplicated `MemoryId` sequence for an episode (`episode_steps`
     /// ordered by `step_index ASC` first, followed by any extra IDs in `episodes.memory_ids`).
     pub async fn get_episode_memory_ids(&self, episode_id: &str) -> Result<Vec<MemoryId>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut ids: Vec<String> = Vec::new();
         {
             let mut stmt = conn.prepare(

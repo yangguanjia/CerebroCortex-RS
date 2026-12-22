@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
 use cerebro::{
+    CerebroCortex,
     models::MemoryNode,
     types::{AgentId, LinkType, MemoryType, Visibility, VisibilityScope},
-    CerebroCortex,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::tools;
 
@@ -176,6 +176,8 @@ pub(super) fn audit_action(name: &str, args: &Value) -> Option<&'static str> {
         "register_agent",
         "send_message",
         "dream_run",
+        "fork_counterfactual",
+        "hitl_adjudicate",
     ];
     if name == "describe_image" {
         return args["remember"]
@@ -187,7 +189,14 @@ pub(super) fn audit_action(name: &str, args: &Value) -> Option<&'static str> {
 }
 
 pub(super) fn audit_memory_id(args: &Value, result: &Value) -> Option<String> {
-    for key in ["memory_id", "procedure_id", "episode_id", "schema_id"] {
+    for key in [
+        "memory_id",
+        "parent_memory_id",
+        "branch_id",
+        "procedure_id",
+        "episode_id",
+        "schema_id",
+    ] {
         if let Some(s) = args[key].as_str() {
             return Some(s.to_string());
         }
@@ -279,6 +288,7 @@ pub(super) fn error_code(message: &str) -> i64 {
         || m.contains("invalid memory_type")
         || m.contains("invalid link_type")
         || m.contains("unknown visibility")
+        || m.contains("unknown decision")
     {
         -32602
     } else {

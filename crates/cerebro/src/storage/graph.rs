@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
-use petgraph::{graph::NodeIndex, Graph};
+use petgraph::{Graph, graph::NodeIndex};
 
 use crate::{models::AssociativeLink, storage::SqliteStore, types::MemoryId};
 
@@ -62,7 +64,7 @@ impl GraphStore {
             return;
         };
         self.graph.remove_node(idx); // swaps the last node into `idx`
-                                     // If a node was swapped into `idx`, its map entry is now stale → repair it.
+        // If a node was swapped into `idx`, its map entry is now stale → repair it.
         if let Some(swapped_id) = self.graph.node_weight(idx) {
             self.index.insert(swapped_id.clone(), idx);
         }
@@ -89,11 +91,9 @@ impl GraphStore {
             .edges_connecting(src, tgt)
             .find(|e| e.weight().link_type == link.link_type)
             .map(|e| e.id());
-        if let Some(eidx) = existing {
-            let e = self
-                .graph
-                .edge_weight_mut(eidx)
-                .expect("edge index from edges_connecting");
+        if let Some(eidx) = existing
+            && let Some(e) = self.graph.edge_weight_mut(eidx)
+        {
             e.weight = e.weight.max(link.weight);
             e.last_traversed = Some(link.created_at);
             e.traversal_count += 1;
@@ -153,13 +153,13 @@ impl GraphStore {
             .edges_connecting(u, v)
             .find(|e| e.weight().link_type == link_type)
             .map(|e| e.id());
-        if let Some(id) = eid {
-            if let Some(w) = self.graph.edge_weight_mut(id) {
-                w.weight = new_weight;
-                w.last_traversed = Some(now);
-                w.traversal_count = w.traversal_count.saturating_add(1);
-                return true;
-            }
+        if let Some(id) = eid
+            && let Some(w) = self.graph.edge_weight_mut(id)
+        {
+            w.weight = new_weight;
+            w.last_traversed = Some(now);
+            w.traversal_count = w.traversal_count.saturating_add(1);
+            return true;
         }
         false
     }
@@ -181,12 +181,12 @@ impl GraphStore {
             .edges_connecting(u, v)
             .find(|e| e.weight().link_type == link_type)
             .map(|e| e.id());
-        if let Some(id) = eid {
-            if let Some(w) = self.graph.edge_weight_mut(id) {
-                w.last_traversed = Some(now);
-                w.traversal_count = w.traversal_count.saturating_add(1);
-                return true;
-            }
+        if let Some(id) = eid
+            && let Some(w) = self.graph.edge_weight_mut(id)
+        {
+            w.last_traversed = Some(now);
+            w.traversal_count = w.traversal_count.saturating_add(1);
+            return true;
         }
         false
     }

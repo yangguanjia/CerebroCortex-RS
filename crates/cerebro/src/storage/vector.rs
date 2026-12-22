@@ -1,96 +1,76 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
+use arc_swap::ArcSwapOption;
 use rusqlite::params;
 use tokio::sync::Mutex;
 
-use crate::{storage::SqliteStore, types::MemoryId};
+pub use crate::storage::embedder::EmbedderHandle;
+use crate::{
+    config::EmbeddingProfile,
+    storage::{SqliteStore, vec_index::PureVecIndex},
+    types::MemoryId,
+};
 
-/// Lock-free embedder handle (`CB-007` / `CB-019` / `M-18`).
-///
-/// Wraps `fastembed::TextEmbedding` when the default `embeddings` Cargo feature
-/// is enabled, and degrades cleanly when compiled with `--no-default-features`
-/// for Nano / FTS5-only builds.
-#[derive(Clone)]
-pub struct EmbedderHandle {
-    #[cfg(feature = "embeddings")]
-    inner: Arc<fastembed::TextEmbedding>,
+/// Result of an atomic 4-step embedding profile hot-swap (`GAP-1`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SwitchProfileReport {
+    pub old_profile_id: Option<String>,
+    pub new_profile_id: String,
+    pub reembedded_count: usize,
+    pub backup_path: Option<PathBuf>,
 }
 
-impl EmbedderHandle {
-    /// Run single-text embedding on `spawn_blocking` without holding storage locks.
-    pub async fn embed_one(&self, text: String) -> Result<Vec<f32>> {
-        #[cfg(feature = "embeddings")]
-        {
-            let inner = Arc::clone(&self.inner);
-            tokio::task::spawn_blocking(move || {
-                inner.embed(vec![text], None).map(|mut v| v.remove(0))
-            })
-            .await?
-        }
-        #[cfg(not(feature = "embeddings"))]
-        {
-            let _ = text;
-            anyhow::bail!("compiled without `embeddings` feature")
-        }
-    }
-
-    /// Run batched text embeddings on `spawn_blocking` without holding storage locks.
-    pub async fn embed_batch(&self, texts: Vec<String>) -> Result<Vec<Vec<f32>>> {
-        #[cfg(feature = "embeddings")]
-        {
-            let inner = Arc::clone(&self.inner);
-            tokio::task::spawn_blocking(move || inner.embed(texts, None)).await?
-        }
-        #[cfg(not(feature = "embeddings"))]
-        {
-            let _ = texts;
-            anyhow::bail!("compiled without `embeddings` feature")
-        }
-    }
-}
-
-/// Vector similarity search via sqlite-vec (vec0) + FTS5 keyword fallback.
+/// Vector similarity search via Pure Safe Rust `PureVecIndex` + FTS5 keyword fallback.
 ///
-/// sqlite-vec is registered as an auto-extension in SqliteStore::open.
-/// If that fails (extension missing on system), vec_available stays false and
-/// every search falls through to the FTS5 path automatically.
-///
-/// Embeddings: fastembed BAAI/bge-small-en-v1.5 — 384-dim f32.
-/// fastembed is initialized lazily; if the model cannot be loaded (no net on first
-/// run, ONNX runtime error, or `--no-default-features`), embedder stays None and
-/// FTS5 is the sole search path.
+/// `PureVecIndex` is hydrated from `memories.embedding` on `SqliteStore::open` and
+/// kept in sync on every write/delete/restore. Searches run wait-free over contiguous
+/// SoA L2-normalized 384-dim vectors with zero C extensions and zero write-lock contention.
 pub struct VectorStore {
     conn: Arc<Mutex<rusqlite::Connection>>,
-    embedder: Option<EmbedderHandle>,
+    read_conn: Arc<Mutex<rusqlite::Connection>>,
+    vec_index: PureVecIndex,
+    embedder: Arc<ArcSwapOption<EmbedderHandle>>,
     pub vec_available: bool,
 }
 
 impl VectorStore {
     pub async fn new(sqlite: &SqliteStore, embed_model: &str) -> Result<Self> {
         let conn = sqlite.shared_conn();
+        let read_conn = sqlite.shared_read_conn();
+        let vec_index = sqlite.vec_index();
         let vec_available = sqlite.vec_available;
 
-        // Initialize fastembed unless embed_model is empty (skipped in tests)
+        // Initialize embedder unless embed_model is empty (skipped in tests)
         // or the crate was built without the `embeddings` feature (`M-18`).
         #[cfg(feature = "embeddings")]
-        let embedder = if embed_model.is_empty() {
+        let embedder = if embed_model.trim().is_empty() || embed_model.eq_ignore_ascii_case("none")
+        {
             None
         } else {
             let model_str = embed_model.to_string();
-            match tokio::task::spawn_blocking(move || init_fastembed(&model_str)).await {
-                Ok(Ok(model)) => {
-                    tracing::info!("fastembed model loaded: {embed_model}");
-                    Some(EmbedderHandle {
-                        inner: Arc::new(model),
-                    })
+            match tokio::task::spawn_blocking(move || EmbedderHandle::from_model_name(&model_str))
+                .await
+            {
+                Ok(Ok(handle)) => {
+                    tracing::info!(
+                        "embedder loaded: {} (dim={}, ctx={})",
+                        handle.profile().id,
+                        handle.profile().target_dim,
+                        handle.profile().max_tokens
+                    );
+                    Some(handle)
                 }
                 Ok(Err(e)) => {
-                    tracing::warn!("fastembed init failed ({e}) — embedding disabled, FTS5 only");
+                    tracing::warn!("embedder init failed ({e}) — embedding disabled, FTS5 only");
                     None
                 }
                 Err(e) => {
-                    tracing::warn!("fastembed spawn_blocking failed ({e}) — FTS5 only");
+                    tracing::warn!("embedder spawn_blocking failed ({e}) — FTS5 only");
                     None
                 }
             }
@@ -108,62 +88,229 @@ impl VectorStore {
 
         Ok(Self {
             conn,
-            embedder,
+            read_conn,
+            vec_index,
+            embedder: Arc::new(ArcSwapOption::new(embedder.map(Arc::new))),
             vec_available,
         })
     }
 
-    /// Embed content and persist the vector.
+    /// Access the underlying lock-free `PureVecIndex`.
+    pub fn vec_index(&self) -> &PureVecIndex {
+        &self.vec_index
+    }
+
+    /// Return the currently active embedding profile ID, if an embedder is loaded.
+    pub fn active_profile_id(&self) -> Option<String> {
+        self.embedder
+            .load()
+            .as_ref()
+            .map(|e| e.profile().id.clone())
+    }
+
+    /// Atomically hot-swap the active embedding profile via a 4-step protocol:
+    /// 1. Load the new `EmbedderHandle::from_profile(profile)` in `spawn_blocking`
+    ///    (short-circuiting if `profile.id` is already active).
+    /// 2. Create a consistent SQLite WAL backup (`VACUUM INTO <db>.pre-switch-<ts>.bak`)
+    ///    when file-backed (cleanly skipped for `:memory:` databases).
+    /// 3. Clear `PureVecIndex` and delete incompatible `jepa_models` rows so old
+    ///    coordinate spaces never pollute the new embedding space.
+    /// 4. Atomically publish the new embedder into `ArcSwapOption`, then re-embed all
+    ///    non-deleted memories in batches of 64 using `embed_passages` and update both
+    ///    `memories.embedding` and `PureVecIndex`.
+    pub async fn switch_embedding_profile(
+        &self,
+        sqlite: &SqliteStore,
+        profile: &EmbeddingProfile,
+    ) -> Result<SwitchProfileReport> {
+        self.switch_embedding_profile_with_options(sqlite, profile, false)
+            .await
+    }
+
+    /// Same as `switch_embedding_profile`, with an explicit `force` flag to re-embed
+    /// even when `profile.id` matches the currently active profile.
+    pub async fn switch_embedding_profile_with_options(
+        &self,
+        sqlite: &SqliteStore,
+        profile: &EmbeddingProfile,
+        force: bool,
+    ) -> Result<SwitchProfileReport> {
+        const REEMBED_BATCH_SIZE: usize = 64;
+
+        // Step 1: Check active profile & load new embedder off-thread (fail-closed before mutation).
+        let old_profile_id = self.active_profile_id();
+        if !force && old_profile_id.as_deref() == Some(profile.id.as_str()) {
+            return Ok(SwitchProfileReport {
+                old_profile_id,
+                new_profile_id: profile.id.clone(),
+                reembedded_count: 0,
+                backup_path: None,
+            });
+        }
+
+        let target_profile = profile.clone();
+        let new_embedder =
+            tokio::task::spawn_blocking(move || EmbedderHandle::from_profile(&target_profile))
+                .await
+                .map_err(|e| anyhow::anyhow!("switch_embedding_profile join error: {e}"))??;
+
+        let write_conn = sqlite.shared_conn();
+        let read_conn = sqlite.shared_read_conn();
+
+        // Step 2: SQLite WAL safe checkpoint + `VACUUM INTO` backup for file-backed DBs.
+        let backup_path = {
+            let conn = write_conn.lock().await;
+            let db_file = main_database_file(&conn)?;
+            if let Some(path) = db_file {
+                let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+                let mut os = path.as_os_str().to_os_string();
+                os.push(format!(".pre-switch-{ts}.bak"));
+                let bak = PathBuf::from(os);
+                let bak_str = bak.to_string_lossy().into_owned();
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+                conn.execute("VACUUM INTO ?1", params![bak_str])?;
+                tighten_backup_permissions(&bak);
+                Some(bak)
+            } else {
+                None
+            }
+        };
+
+        // Step 3: Clear PureVecIndex and purge incompatible `jepa_models` rows.
+        self.vec_index.clear_all();
+        {
+            let conn = write_conn.lock().await;
+            conn.execute(
+                "DELETE FROM jepa_models WHERE embed_model_id != ?1",
+                params![profile.id],
+            )?;
+        }
+
+        // Step 4: Atomically publish the new embedder and re-embed all live memories in batches of 64.
+        self.embedder.store(Some(Arc::new(new_embedder.clone())));
+
+        let mut reembedded_count = 0usize;
+        let mut last_rowid: i64 = 0;
+
+        loop {
+            let batch: Vec<(i64, MemoryId, String)> = {
+                let conn = read_conn.lock().await;
+                let mut stmt = conn.prepare(
+                    "SELECT rowid, id, content FROM memories \
+                     WHERE deleted_at IS NULL AND rowid > ?1 \
+                     ORDER BY rowid ASC LIMIT ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![last_rowid, REEMBED_BATCH_SIZE as i64], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            MemoryId(row.get::<_, String>(1)?),
+                            row.get::<_, String>(2)?,
+                        ))
+                    })?;
+                let mut out = Vec::with_capacity(REEMBED_BATCH_SIZE);
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+
+            if batch.is_empty() {
+                break;
+            }
+            if let Some((max_rowid, _, _)) = batch.last() {
+                last_rowid = *max_rowid;
+            }
+
+            let texts: Vec<String> = batch.iter().map(|(_, _, c)| c.clone()).collect();
+            let vectors = new_embedder.embed_passages(&texts).await?;
+            if vectors.len() != batch.len() {
+                anyhow::bail!(
+                    "switch_embedding_profile: embedder returned {} vectors for {} passages",
+                    vectors.len(),
+                    batch.len()
+                );
+            }
+
+            let mut updated_pairs: Vec<(MemoryId, Vec<f32>)> = Vec::with_capacity(batch.len());
+            {
+                let mut conn = write_conn.lock().await;
+                let tx = conn.transaction()?;
+                for ((_, id, _), vec) in batch.into_iter().zip(vectors) {
+                    let blob = vec_to_blob(&vec);
+                    let changed = tx.execute(
+                        "UPDATE memories SET embedding = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                        params![blob, id.0],
+                    )?;
+                    if changed > 0 {
+                        updated_pairs.push((id, vec));
+                    }
+                }
+                tx.commit()?;
+            }
+
+            for (id, vec) in updated_pairs {
+                if self.vec_available {
+                    self.vec_index.upsert(id, &vec)?;
+                }
+                reembedded_count += 1;
+            }
+        }
+
+        tracing::info!(
+            old_profile = ?old_profile_id,
+            new_profile = %profile.id,
+            reembedded_count,
+            backup_path = ?backup_path,
+            "embedding profile hot-swapped"
+        );
+
+        Ok(SwitchProfileReport {
+            old_profile_id,
+            new_profile_id: profile.id.clone(),
+            reembedded_count,
+            backup_path,
+        })
+    }
+
+    /// Embed content as a passage and persist the 384-dim vector.
     ///
-    /// Stores the embedding as a BLOB in `memories.embedding` and, if vec0 is
-    /// available, inserts into `memory_vectors` keyed by the memory's integer rowid.
-    /// Returns the embedding or an empty vec if fastembed is not available.
+    /// Persists the embedding as a BLOB in `memories.embedding` (single source of truth)
+    /// and updates `PureVecIndex` atomically after commit. Returns an empty vec if no
+    /// embedder is loaded.
     pub async fn embed_and_store(&self, memory_id: &MemoryId, content: &str) -> Result<Vec<f32>> {
-        let Some(ref embedder) = self.embedder else {
+        let Some(embedder) = self.embedder.load_full() else {
             return Ok(vec![]);
         };
 
-        let embedding = embedder.embed_one(content.to_string()).await?;
-
-        let blob = vec_to_blob(&embedding);
-        let mut conn = self.conn.lock().await;
-        let tx = conn.transaction()?;
-
-        // Persist in memories.embedding column + vec0 inside one transaction (`M-03`).
-        tx.execute(
-            "UPDATE memories SET embedding = ?1 WHERE id = ?2",
-            params![blob, memory_id.0],
-        )?;
-        if self.vec_available {
-            upsert_memory_vector(&tx, memory_id, &blob)?;
-        }
-        tx.commit()?;
-
+        let embedding = embedder.embed_passage(content).await?;
+        self.store_raw_embedding(memory_id, &embedding).await?;
         Ok(embedding)
     }
 
-    /// Store a pre-computed embedding (for testing / offline ingestion).
+    /// Store a pre-computed 384-dim embedding (for testing / offline ingestion / lock-free embed).
     pub async fn store_raw_embedding(&self, memory_id: &MemoryId, embedding: &[f32]) -> Result<()> {
         let blob = vec_to_blob(embedding);
-        let mut conn = self.conn.lock().await;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "UPDATE memories SET embedding = ?1 WHERE id = ?2",
-            params![blob, memory_id.0],
-        )?;
-        if self.vec_available {
-            upsert_memory_vector(&tx, memory_id, &blob)?;
+        let changed = {
+            let mut conn = self.conn.lock().await;
+            let tx = conn.transaction()?;
+            let n = tx.execute(
+                "UPDATE memories SET embedding = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+                params![blob, memory_id.0],
+            )?;
+            tx.commit()?;
+            n
+        };
+        if changed > 0 && self.vec_available {
+            self.vec_index.upsert(memory_id.clone(), embedding)?;
         }
-        tx.commit()?;
         Ok(())
     }
 
     // ── CLIP visual recall (search_vision) ──────────────────────────────────
-    // A separate 512-dim CLIP image-vector space (distinct from the 384-dim bge
-    // text store above). Stored in the plain `vision_embeddings` row table; recall
-    // is brute-force cosine in Rust (image counts are modest). The embedding itself
-    // is computed by the caller (`cerebro::vision` CLIP towers) — this layer only
-    // persists + ranks, so the store stays embedder-agnostic.
+    // A separate 512-dim CLIP image-vector space (distinct from the 384-dim text
+    // store above). Stored in the plain `vision_embeddings` row table; recall
+    // is brute-force cosine in Rust (image counts are modest).
 
     /// Persist (or replace) a memory's CLIP image embedding + source path.
     pub async fn store_vision_embedding(
@@ -197,7 +344,7 @@ impl VectorStore {
         if k == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let sql = format!(
             "SELECT ve.memory_id, ve.embedding, ve.image_path \
              FROM vision_embeddings ve \
@@ -221,12 +368,12 @@ impl VectorStore {
             let sim = cosine(query, &blob_to_vec(&blob));
             scored.push((MemoryId(id), sim, path));
         }
-        scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.0.cmp(&b.0.0)));
         scored.truncate(k);
         Ok(scored)
     }
 
-    /// Direct cosine KNN over `memory_vectors` given an already-computed 384-dim
+    /// Direct cosine KNN over `PureVecIndex` given an already-computed 384-dim
     /// vector (`PF-05` — also powers Micro-JEPA latent phantom-hop queries in `J2`).
     pub async fn search_by_vector(
         &self,
@@ -244,9 +391,8 @@ impl VectorStore {
 
     /// Return top-k most similar memory IDs.
     ///
-    /// When vec0 is available and the embedder is initialized, runs cosine-distance
-    /// KNN in sqlite-vec (over-fetches 5× then filters by scope).
-    /// Falls back to FTS5 BM25 keyword search otherwise.
+    /// Runs cosine KNN via lock-free `PureVecIndex` when the embedder is initialized,
+    /// falling back to FTS5 BM25 keyword search when no vectors match or no embedder is loaded.
     pub async fn search(
         &self,
         query: &str,
@@ -254,15 +400,14 @@ impl VectorStore {
         scope_sql: &str,
         scope_params: &[String],
     ) -> Result<Vec<(MemoryId, f32)>> {
-        if self.vec_available {
-            if let Some(ref embedder) = self.embedder {
-                let results = self
-                    .vec_search(query, k, scope_sql, scope_params, embedder.clone())
-                    .await?;
-                if !results.is_empty() {
-                    return Ok(results);
-                }
-                // vec0 returned nothing (e.g. no embeddings stored yet) — fall through to FTS5
+        if self.vec_available
+            && let Some(embedder) = self.embedder.load_full()
+        {
+            let results = self
+                .vec_search(query, k, scope_sql, scope_params, (*embedder).clone())
+                .await?;
+            if !results.is_empty() {
+                return Ok(results);
             }
         }
         self.fts5_search(query, k, scope_sql, scope_params).await
@@ -270,9 +415,7 @@ impl VectorStore {
 
     /// `search` with a caller-supplied query embedding (CB-019): this method
     /// NEVER embeds — the caller computes the vector lock-free *before* taking
-    /// the storage guard (see `CerebroCortex::embed_lockfree`), so query
-    /// inference can't stall writers for the embed duration. `None` (no
-    /// embedder, or the embed failed upstream) → straight to FTS5.
+    /// the storage guard. `None` → straight to FTS5.
     pub async fn search_seeded(
         &self,
         query: &str,
@@ -281,13 +424,12 @@ impl VectorStore {
         scope_params: &[String],
         query_vec: Option<&[f32]>,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        if self.vec_available {
-            if let Some(qv) = query_vec {
-                let results = self.vec_search_blob(qv, k, scope_sql, scope_params).await?;
-                if !results.is_empty() {
-                    return Ok(results);
-                }
-                // vec0 returned nothing (e.g. no embeddings stored yet) — fall through to FTS5
+        if self.vec_available
+            && let Some(qv) = query_vec
+        {
+            let results = self.vec_search_blob(qv, k, scope_sql, scope_params).await?;
+            if !results.is_empty() {
+                return Ok(results);
             }
         }
         self.fts5_search(query, k, scope_sql, scope_params).await
@@ -296,14 +438,15 @@ impl VectorStore {
     /// Clone of the embedder handle so callers can run inference WITHOUT any
     /// storage lock held (CB-007/CB-019). `None` on the FTS5-only tier.
     pub fn embedder_handle(&self) -> Option<EmbedderHandle> {
-        self.embedder.clone()
+        self.embedder.load_full().map(|arc| (*arc).clone())
     }
 
     pub fn is_vec_available(&self) -> bool {
         self.vec_available
     }
+
     pub fn is_embedder_loaded(&self) -> bool {
-        self.embedder.is_some()
+        self.embedder.load().is_some()
     }
 
     // -----------------------------------------------------------------------
@@ -318,14 +461,13 @@ impl VectorStore {
         scope_params: &[String],
         embedder: EmbedderHandle,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        let query_vec = embedder.embed_one(query.to_string()).await?;
+        let query_vec = embedder.embed_query(query).await?;
         self.vec_search_blob(&query_vec, k, scope_sql, scope_params)
             .await
     }
 
-    /// The vec0 KNN body, given an already-computed query vector — shared by
-    /// `vec_search` (embeds itself) and `search_seeded` (caller embedded
-    /// lock-free, CB-019).
+    /// Scope-filtered cosine KNN via wait-free `PureVecIndex` (zero `vec0` SQL,
+    /// zero DB lock held during the SIMD vector scan).
     async fn vec_search_blob(
         &self,
         query_vec: &[f32],
@@ -333,46 +475,42 @@ impl VectorStore {
         scope_sql: &str,
         scope_params: &[String],
     ) -> Result<Vec<(MemoryId, f32)>> {
-        if k == 0 {
+        if k == 0 || self.vec_index.is_empty() {
             return Ok(Vec::new());
         }
-        // H-03: `sqlite-vec 0.1.9` enforces `SQLITE_VEC_VEC0_K_MAX = 4096` and
-        // hard-errors (`SQLITE_ERROR`) on larger `LIMIT`s; `saturating_mul` prevents
-        // `usize` overflow while `clamp(64, 4096)` keeps small-`k` scoped queries healthy.
-        const VEC0_MAX_K: usize = 4096;
-        let query_blob = vec_to_blob(query_vec);
-        let candidates = k.saturating_mul(5).clamp(64, VEC0_MAX_K) as i64;
-        let k_i64 = k.min(VEC0_MAX_K) as i64;
 
-        // Over-fetch from vec0, then apply scope + deleted filter in outer query.
-        // vec0 distance is cosine distance [0, 1]; similarity = 1 - distance.
-        let sql = format!(
-            "SELECT m.id, 1.0 - v.distance \
-             FROM (SELECT rowid, distance FROM memory_vectors \
-                   WHERE embedding MATCH ? ORDER BY distance LIMIT ?) v \
-             JOIN memories m ON m.rowid = v.rowid \
-             WHERE {scope_sql} AND m.deleted_at IS NULL \
-             ORDER BY v.distance LIMIT ?"
-        );
+        // Resolve visible live IDs on the dedicated read-only WAL connection,
+        // then drop the lock immediately before scanning `PureVecIndex`.
+        let allowed: HashSet<MemoryId> = {
+            let conn = self.read_conn.lock().await;
+            let sql = format!(
+                "SELECT id FROM memories WHERE {scope_sql} AND deleted_at IS NULL \
+                 AND embedding IS NOT NULL"
+            );
+            let dyn_params: Vec<&dyn rusqlite::ToSql> = scope_params
+                .iter()
+                .map(|s| s as &dyn rusqlite::ToSql)
+                .collect();
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(dyn_params.as_slice(), |row| row.get::<_, String>(0))?;
+            let mut set = HashSet::new();
+            for row in rows {
+                set.insert(MemoryId(row?));
+            }
+            set
+        };
 
-        let conn = self.conn.lock().await;
-        let mut dyn_params: Vec<&dyn rusqlite::ToSql> = vec![&query_blob, &candidates];
-        for s in scope_params {
-            dyn_params.push(s);
+        if allowed.is_empty() {
+            return Ok(Vec::new());
         }
-        dyn_params.push(&k_i64);
 
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(dyn_params.as_slice(), |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)? as f32))
-        })?;
-
-        let mut results = Vec::new();
-        for row in rows {
-            let (id, score) = row?;
-            results.push((MemoryId(id), score.clamp(0.0, 1.0)));
-        }
-        Ok(results)
+        let hits = self
+            .vec_index
+            .search_topk(query_vec, k, |id| allowed.contains(id))?;
+        Ok(hits
+            .into_iter()
+            .map(|(id, score)| (id, score.clamp(0.0, 1.0)))
+            .collect())
     }
 
     async fn fts5_search(
@@ -382,9 +520,6 @@ impl VectorStore {
         scope_sql: &str,
         scope_params: &[String],
     ) -> Result<Vec<(MemoryId, f32)>> {
-        // Quote each token individually — FTS5 treats "word1" "word2" as implicit
-        // AND with no positional constraint, which matches the original semantics
-        // while safely neutralizing any FTS5 operators in the raw query string.
         let safe_query: String = query
             .split_whitespace()
             .filter_map(|w| {
@@ -397,18 +532,11 @@ impl VectorStore {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        let safe_query = if safe_query.is_empty() {
+        if safe_query.is_empty() {
             return Ok(Vec::new());
-        } else {
-            safe_query
-        };
+        }
         let k_i64 = k as i64;
 
-        // CB-014: surface FTS5's bm25() rank instead of a flat 0.5, so keyword
-        // relevance actually discriminates results when this score feeds
-        // recall_score (vector_sim, the largest weight) and the spreading seed.
-        // bm25() is more negative for a better match; map it monotonically into
-        // (0,1] via a logistic on the negated score so a better match scores higher.
         let sql = format!(
             "SELECT m.id, bm25(memories_fts) FROM memories_fts \
              JOIN memories m ON m.id = memories_fts.id \
@@ -416,7 +544,7 @@ impl VectorStore {
              ORDER BY rank LIMIT ?"
         );
 
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut all_params: Vec<&dyn rusqlite::ToSql> = vec![&safe_query];
         for s in scope_params {
             all_params.push(s);
@@ -431,7 +559,6 @@ impl VectorStore {
         let mut results = Vec::new();
         for row in rows {
             let (id, bm25) = row?;
-            // bm25 < 0 → relevance > 0.5 (good match); bm25 → 0 → relevance → 0.5.
             let relevance = (1.0 / (1.0 + (bm25 as f32).exp())).clamp(0.0, 1.0);
             results.push((MemoryId(id), relevance));
         }
@@ -443,7 +570,42 @@ impl VectorStore {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Serialize a f32 slice as little-endian bytes — the format sqlite-vec expects.
+/// Return the on-disk path for SQLite's `main` database, or `None` for `:memory:` / temp DBs.
+fn main_database_file(conn: &rusqlite::Connection) -> Result<Option<PathBuf>> {
+    let mut stmt = conn.prepare("PRAGMA database_list")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+    })?;
+    for r in rows {
+        let (name, file) = r?;
+        if name == "main" {
+            let trimmed = file.trim();
+            if trimmed.is_empty() || trimmed == ":memory:" {
+                return Ok(None);
+            }
+            return Ok(Some(PathBuf::from(trimmed)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn tighten_backup_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.exists()
+        && let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    {
+        tracing::warn!(
+            "failed to enforce 0600 permissions on backup {}: {e}",
+            path.display()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn tighten_backup_permissions(_path: &std::path::Path) {}
+
+/// Serialize a f32 slice as little-endian bytes for `memories.embedding` BLOB storage.
 pub fn vec_to_blob(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
@@ -475,92 +637,46 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     dot / (na.sqrt() * nb.sqrt())
 }
 
-/// Upsert a memory's row in the vec0 index, keyed by its integer rowid.
-///
-/// sqlite-vec's vec0 virtual table does **not** honor `INSERT OR REPLACE` — it
-/// raises "UNIQUE constraint failed on memory_vectors primary key" when the rowid
-/// already holds a vector (i.e. re-embedding an existing memory via update_memory).
-/// So delete the stale row then insert — the same convention `insert_memory` /
-/// `purge_memory` already use (CB-005). No-op if the memory row is gone (the
-/// SELECT yields no rowid). Caller holds the connection lock, so the pair is
-/// effectively atomic against other writers.
-fn upsert_memory_vector(
-    conn: &rusqlite::Connection,
-    memory_id: &MemoryId,
-    blob: &[u8],
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM memory_vectors WHERE rowid IN \
-         (SELECT rowid FROM memories WHERE id = ?1)",
-        params![memory_id.0],
-    )?;
-    conn.execute(
-        "INSERT INTO memory_vectors(rowid, embedding) \
-         SELECT rowid, ?1 FROM memories WHERE id = ?2 AND deleted_at IS NULL",
-        params![blob, memory_id.0],
-    )?;
-    Ok(())
-}
-
-#[cfg(feature = "embeddings")]
-fn init_fastembed(model_name: &str) -> Result<fastembed::TextEmbedding> {
-    use fastembed::{EmbeddingModel, InitOptions, TextEmbedding};
-    // Only bge-small is wired through (384-dim — what the vector store assumes). An
-    // unrecognized model name must NOT disable embeddings: that degraded cerebro to
-    // FTS5-only *silently* and cost a long debugging hunt. Fall back to bge-small and
-    // warn loudly instead — memory search keeps working.
-    let model = match model_name {
-        "BAAI/bge-small-en-v1.5" => EmbeddingModel::BGESmallENV15,
-        other => {
-            tracing::warn!(
-                "unsupported embed model '{other}' — falling back to BAAI/bge-small-en-v1.5 \
-                 (embeddings stay enabled; set CEREBRO_EMBED_MODEL=BAAI/bge-small-en-v1.5 to silence)"
-            );
-            EmbeddingModel::BGESmallENV15
-        }
-    };
-    TextEmbedding::try_new(InitOptions::new(model))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::MemoryNode;
     use crate::types::MemoryType;
 
-    async fn fresh_store() -> (SqliteStore, VectorStore, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let sqlite = SqliteStore::open(&dir.path().join("t.db")).await.unwrap();
-        let vector = VectorStore::new(&sqlite, "").await.unwrap(); // "" → no embedder
-        (sqlite, vector, dir)
+    async fn fresh_store() -> Result<(SqliteStore, VectorStore, tempfile::TempDir)> {
+        let dir = tempfile::tempdir()?;
+        let sqlite = SqliteStore::open(&dir.path().join("t.db")).await?;
+        let vector = VectorStore::new(&sqlite, "").await?; // "" → no embedder
+        Ok((sqlite, vector, dir))
     }
 
-    /// Regression (reported by APEX, 2026-06-20): re-embedding an existing memory
-    /// must not fail. sqlite-vec's vec0 table rejects `INSERT OR REPLACE` (raises
-    /// "UNIQUE constraint failed on memory_vectors primary key" on an existing
-    /// rowid), which is exactly what `update_memory`'s re-embed hit. `store_raw_
-    /// embedding` shares the vec-upsert path with `embed_and_store`, so this covers
-    /// both without needing the ONNX model.
+    /// Regression (CB-005 / Wave 0 PureVecIndex): re-embedding an existing memory
+    /// updates both SQLite `memories.embedding` and `PureVecIndex` cleanly.
     #[tokio::test]
-    async fn reembedding_an_existing_memory_succeeds() {
-        let (sqlite, vector, _dir) = fresh_store().await;
-        assert!(
-            vector.vec_available,
-            "vec0 must be available for this regression test"
-        );
+    async fn reembedding_an_existing_memory_succeeds() -> Result<()> {
+        let (sqlite, vector, _dir) = fresh_store().await?;
+        assert!(vector.vec_available);
 
         let node = MemoryNode::new("a thermal frame caption", MemoryType::Episodic);
-        sqlite.insert_memory(&node).await.unwrap();
+        sqlite.insert_memory(&node).await?;
 
-        vector
-            .store_raw_embedding(&node.id, &vec![0.1f32; 384])
-            .await
-            .expect("first embed");
-        // The bug: this second write hit `UNIQUE constraint failed on memory_vectors`.
-        vector
-            .store_raw_embedding(&node.id, &vec![0.9f32; 384])
-            .await
-            .expect("re-embed of the same memory must succeed");
+        let mut v1 = vec![0.0f32; 384];
+        v1[0] = 1.0;
+        let mut v2 = vec![0.0f32; 384];
+        v2[1] = 1.0;
+
+        vector.store_raw_embedding(&node.id, &v1).await?;
+        vector.store_raw_embedding(&node.id, &v2).await?;
+        assert_eq!(vector.vec_index().len(), 1);
+
+        let (scope_sql, scope_params) = crate::types::VisibilityScope::global().sql_filter();
+        let hits = vector
+            .search_by_vector(&v2, 5, scope_sql, &scope_params)
+            .await?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, node.id);
+        assert!((hits[0].1 - 1.0).abs() < 1e-5);
+        Ok(())
     }
 
     #[test]
@@ -578,44 +694,36 @@ mod tests {
         assert_eq!(cosine(&[0.0, 0.0], &[1.0, 1.0]), 0.0, "zero vector → 0");
     }
 
-    // The CLIP visual-recall store/search ranking, exercised with fake vectors so it
-    // needs no ONNX model. Covers the brute-force cosine ordering, image_path
-    // round-trip, and the ON CONFLICT replace.
     #[tokio::test]
-    async fn vision_store_and_search_ranks_by_cosine() {
+    async fn vision_store_and_search_ranks_by_cosine() -> Result<()> {
         use crate::types::{AgentId, Visibility, VisibilityScope};
 
-        let (sqlite, vector, _dir) = fresh_store().await;
+        let (sqlite, vector, _dir) = fresh_store().await?;
         let a = MemoryNode::new("a red bicycle", MemoryType::Episodic);
         let b = MemoryNode::new("a blue car", MemoryType::Episodic);
         let mut priv_other = MemoryNode::new("alice private diagram", MemoryType::Episodic);
         priv_other.agent_id = Some(AgentId("alice".into()));
         priv_other.visibility = Visibility::Private;
 
-        sqlite.insert_memory(&a).await.unwrap();
-        sqlite.insert_memory(&b).await.unwrap();
-        sqlite.insert_memory(&priv_other).await.unwrap();
+        sqlite.insert_memory(&a).await?;
+        sqlite.insert_memory(&b).await?;
+        sqlite.insert_memory(&priv_other).await?;
 
         vector
             .store_vision_embedding(&a.id, &[1.0, 0.0, 0.0, 0.0], Some("imgs/a.png"))
-            .await
-            .unwrap();
+            .await?;
         vector
             .store_vision_embedding(&b.id, &[0.0, 1.0, 0.0, 0.0], None)
-            .await
-            .unwrap();
+            .await?;
         vector
             .store_vision_embedding(&priv_other.id, &[1.0, 0.0, 0.0, 0.0], Some("imgs/priv.png"))
-            .await
-            .unwrap();
+            .await?;
 
-        // Scoped to Bob: Alice's private image must be excluded before truncate(k) (`H-04`).
         let bob = VisibilityScope::for_agent(AgentId("bob".into()));
         let (bob_sql, bob_params) = bob.sql_filter();
         let hits = vector
             .vision_search(&[0.9, 0.1, 0.0, 0.0], 5, bob_sql, &bob_params)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].0, a.id, "nearest vector ranks first");
         assert_eq!(
@@ -625,15 +733,12 @@ mod tests {
         );
         assert!(hits[0].1 > hits[1].1, "cosine descending");
 
-        // ON CONFLICT replaces the vector + path in place (no error).
         vector
             .store_vision_embedding(&a.id, &[0.0, 0.0, 1.0, 0.0], Some("imgs/a2.png"))
-            .await
-            .unwrap();
+            .await?;
         let hits2 = vector
             .vision_search(&[0.0, 0.0, 1.0, 0.0], 1, bob_sql, &bob_params)
-            .await
-            .unwrap();
+            .await?;
         assert_eq!(hits2[0].0, a.id);
         assert_eq!(
             hits2[0].2.as_deref(),
@@ -641,15 +746,13 @@ mod tests {
             "path updated on conflict"
         );
 
-        // Soft-deleting `a` removes it from `vision_search` immediately (`H-04`).
         sqlite
             .delete_memory(&a.id, &VisibilityScope::global())
-            .await
-            .unwrap();
+            .await?;
         let hits3 = vector
             .vision_search(&[0.0, 0.0, 1.0, 0.0], 5, bob_sql, &bob_params)
-            .await
-            .unwrap();
+            .await?;
         assert!(hits3.iter().all(|(id, _, _)| *id != a.id));
+        Ok(())
     }
 }

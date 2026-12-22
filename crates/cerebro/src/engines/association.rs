@@ -147,9 +147,11 @@ mod tests {
     fn find_path_returns_none_when_disconnected() {
         let g = make_graph(&["a", "b"], &[]); // no edges
         let engine = LinkEngine::new();
-        assert!(engine
-            .find_path(&g, &MemoryId("a".into()), &MemoryId("b".into()))
-            .is_none());
+        assert!(
+            engine
+                .find_path(&g, &MemoryId("a".into()), &MemoryId("b".into()))
+                .is_none()
+        );
     }
 
     #[test]

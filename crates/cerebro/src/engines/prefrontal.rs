@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `ExecutiveEngine` — prefrontal cortex (`PF-01`, `M-09`, `L-04`).
 //!
 //! Ranks recall candidates using blended vector/ACT-R/FSRS/salience scoring and
@@ -13,9 +15,9 @@ use crate::{
     activation::{actr_activation, recall_score, retrievability},
     config::EMBEDDING_DIM,
     cortex::CerebroCortex,
-    jepa::{l2_normalize_checked, TransitionCondition},
+    jepa::{TransitionCondition, l2_normalize_checked},
     models::MemoryNode,
-    storage::{vector::cosine, ListFilter},
+    storage::{ListFilter, vector::cosine},
     types::{MemoryId, MemoryType, VisibilityScope},
 };
 
@@ -178,7 +180,7 @@ impl ExecutiveEngine {
         let traj_ctx = cortex
             .trajectory
             .lock()
-            .expect("trajectory mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .peek_context_vector(&scope.agent_id, now, EMBEDDING_DIM);
 
         let cur_norm = current_vec.and_then(|v| {

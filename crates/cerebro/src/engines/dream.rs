@@ -1,11 +1,13 @@
+#![forbid(unsafe_code)]
+
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
 use anyhow::Result;
 use chrono::Utc;
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -65,12 +67,10 @@ impl RetentionCaps {
         audit_rows: 20_000,
     };
 
-    /// Pure parse — unit-tested. Unset/garbage → the default; an explicit
-    /// numeric (including 0 = keep forever) wins.
-    pub fn from_env() -> Self {
+    /// Pure parse — unit-tested without mutating process environment variables.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let knob = |name: &str, default: usize| {
-            std::env::var(name)
-                .ok()
+            lookup(name)
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or(default)
         };
@@ -79,6 +79,11 @@ impl RetentionCaps {
             dream_reports: knob("CEREBRO_RETAIN_DREAM_REPORTS", Self::DEFAULT.dream_reports),
             audit_rows: knob("CEREBRO_RETAIN_AUDIT_ROWS", Self::DEFAULT.audit_rows),
         }
+    }
+
+    /// Read retention caps from process environment variables.
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
     }
 }
 // Exo-evolution E2 (variation): LLM budget for the mutation phase that refines
@@ -128,13 +133,11 @@ const REFINE_FITNESS_CEILING: f32 = 0.5;
 // weak straggler (that's refinement's job). ~3 clean successes clears it.
 const MERGE_FITNESS_FLOOR: f32 = 0.4;
 
-const SYSTEM_DREAM: &str =
-    "You are the Dream Engine of CerebroCortex, a brain-analogous AI memory system. \
+const SYSTEM_DREAM: &str = "You are the Dream Engine of CerebroCortex, a brain-analogous AI memory system. \
      You process memories during consolidation, extracting patterns, creating schemas, \
      and finding unexpected connections. Respond in structured JSON only.";
 
-const PROMPT_EXTRACT_PATTERNS: &str =
-    "Analyze these memories and extract reusable patterns or procedures.\n\
+const PROMPT_EXTRACT_PATTERNS: &str = "Analyze these memories and extract reusable patterns or procedures.\n\
 \nMemories:\n{memories}\n\
 \nReturn a JSON array of extracted patterns. Each pattern should have:\n\
 - \"content\": A clear, actionable procedure or pattern (1-3 sentences)\n\
@@ -280,11 +283,22 @@ impl DreamEngine {
 
         // Pre-phase retention (CB-021): bound the three forever-growing tables.
         let caps = RetentionCaps::from_env();
-        match cortex.storage.read().await.sqlite
-            .retention_sweep(caps.versions_per_memory, caps.dream_reports, caps.audit_rows).await {
+        match cortex
+            .storage
+            .read()
+            .await
+            .sqlite
+            .retention_sweep(
+                caps.versions_per_memory,
+                caps.dream_reports,
+                caps.audit_rows,
+            )
+            .await
+        {
             Ok((0, 0, 0)) => {}
             Ok((v, r, a)) => tracing::info!(
-                "dream pre-phase: retention pruned {v} version(s), {r} dream report(s), {a} audit row(s)"),
+                "dream pre-phase: retention pruned {v} version(s), {r} dream report(s), {a} audit row(s)"
+            ),
             Err(e) => tracing::warn!("dream pre-phase: retention_sweep failed: {e}"),
         }
 
@@ -342,6 +356,7 @@ impl DreamEngine {
                 effective_budget,
             )
             .await;
+        let p9 = self.hope_sleep_phase(&scope, &cortex).await;
 
         let p1_ok = p1.is_ok();
         let phases: Vec<PhaseResult> = [
@@ -353,6 +368,7 @@ impl DreamEngine {
             ("skill_competition", pc),
             ("pruning", p5),
             ("rem_recombination", p6),
+            ("hope_sleep_consolidation", p9),
         ]
         .into_iter()
         .map(|(name, r)| r.unwrap_or_else(|e| PhaseResult::failed(name, &e.to_string())))
@@ -407,6 +423,26 @@ impl DreamEngine {
         }
 
         Ok(report)
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 9: HOPE Sleep Consolidation (FastMatrix -> CMS/LongTerm, M <- 0.25*M,
+    // zero momentum, and expired hypothesis branch purge)
+    // -------------------------------------------------------------------------
+    async fn hope_sleep_phase(
+        &self,
+        scope: &VisibilityScope,
+        cortex: &Arc<CerebroCortex>,
+    ) -> Result<PhaseResult> {
+        let start = std::time::Instant::now();
+        let mut result = PhaseResult::new("hope_sleep_consolidation");
+        let sleep_report = crate::hope::hope_sleep_consolidation(cortex, scope).await?;
+        result.memories_processed =
+            sleep_report.patterns_extracted + sleep_report.long_term_promoted;
+        result.memories_pruned = sleep_report.expired_forks_purged;
+        result.schemas_extracted = sleep_report.cms_levels_updated.len();
+        result.duration_secs = start.elapsed().as_secs_f64();
+        Ok(result)
     }
 
     // -------------------------------------------------------------------------
@@ -498,6 +534,25 @@ impl DreamEngine {
                 }
                 Ok(None) => {}
                 Err(e) => tracing::warn!("dream phase 1 vision_bridge_v1 skipped: {e}"),
+            }
+            match train_two_stage_with_shadow_gate(scope, cortex).await {
+                Ok(Some(sg)) => {
+                    result.jepa_steps = result
+                        .jepa_steps
+                        .saturating_add(sg.stage_a_steps)
+                        .saturating_add(sg.stage_b_steps);
+                    jepa_note.push_str(&format!(
+                        "; shadow_gate promoted={} (pe_bp {}/{}, rank_bp {}/{}, l5_false={})",
+                        sg.promoted,
+                        sg.shadow_pe_bp,
+                        sg.active_pe_bp,
+                        sg.shadow_rank_bp,
+                        sg.active_rank_bp,
+                        sg.l5_false_amplifications
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!("dream phase 1 shadow_gate skipped: {e}"),
             }
         }
 
@@ -655,11 +710,13 @@ impl DreamEngine {
                 .join("\n");
 
             let prompt = PROMPT_EXTRACT_PATTERNS.replace("{memories}", &mem_text);
+            // Count every LLM attempt (including failures) toward `DREAM_MAX_LLM_CALLS`
+            // so a broken provider cannot spin endlessly without consuming budget.
+            *calls_used += 1;
+            result.llm_calls += 1;
+            budget_remaining -= 1;
             match self.llm.complete(SYSTEM_DREAM, &prompt).await {
                 Ok(resp) => {
-                    *calls_used += 1;
-                    result.llm_calls += 1;
-                    budget_remaining -= 1;
                     result.memories_processed += indices.len().min(10);
 
                     if let Some(patterns) = parse_json_array(&resp) {
@@ -824,11 +881,11 @@ impl DreamEngine {
                 .join("\n");
 
             let prompt = PROMPT_FORM_SCHEMA.replace("{memories}", &mem_text);
+            *calls_used += 1;
+            result.llm_calls += 1;
+            budget_remaining -= 1;
             match self.llm.complete(SYSTEM_DREAM, &prompt).await {
                 Ok(resp) => {
-                    *calls_used += 1;
-                    result.llm_calls += 1;
-                    budget_remaining -= 1;
                     result.memories_processed += nodes.len();
 
                     if let Some(schema_data) = parse_json_object(&resp) {
@@ -885,9 +942,22 @@ impl DreamEngine {
                             {
                                 Ok(_) => {
                                     total_schemas += 1;
-                                    // M-12(4): materialize real `DerivedFrom` edges in SQLite + petgraph.
+                                    // M-12(4): materialize real `DerivedFrom` edges in SQLite + petgraph,
+                                    // deduplicating targets and checking existence so `links_created` never overcounts.
+                                    let mut linked_targets: HashSet<MemoryId> = HashSet::new();
                                     for src in &mem_ids {
-                                        if *src == node.id {
+                                        if *src == node.id || !linked_targets.insert(src.clone()) {
+                                            continue;
+                                        }
+                                        let already_exists = cortex
+                                            .storage
+                                            .read()
+                                            .await
+                                            .sqlite
+                                            .has_link_between(&node.id, src)
+                                            .await
+                                            .unwrap_or(false);
+                                        if already_exists {
                                             continue;
                                         }
                                         let link = AssociativeLink::new(
@@ -990,11 +1060,11 @@ impl DreamEngine {
                 .join("\n");
 
             let prompt = PROMPT_DISTILL_SKILL.replace("{procedures}", &proc_text);
+            *calls_used += 1;
+            result.llm_calls += 1;
+            budget_remaining -= 1;
             match self.llm.complete(SYSTEM_DREAM, &prompt).await {
                 Ok(resp) => {
-                    *calls_used += 1;
-                    result.llm_calls += 1;
-                    budget_remaining -= 1;
                     result.memories_processed += indices.len().min(10);
 
                     let skill = match parse_json_object(&resp) {
@@ -1075,9 +1145,21 @@ impl DreamEngine {
                         {
                             Ok(_) => {
                                 total_skills += 1;
+                                let mut linked_targets: HashSet<MemoryId> = HashSet::new();
                                 for src_str in &source_ids {
                                     let src_id = MemoryId(src_str.clone());
-                                    if src_id == node.id {
+                                    if src_id == node.id || !linked_targets.insert(src_id.clone()) {
+                                        continue;
+                                    }
+                                    let already_exists = cortex
+                                        .storage
+                                        .read()
+                                        .await
+                                        .sqlite
+                                        .has_link_between(&node.id, &src_id)
+                                        .await
+                                        .unwrap_or(false);
+                                    if already_exists {
                                         continue;
                                     }
                                     let link = AssociativeLink::new(
@@ -1236,17 +1318,6 @@ impl DreamEngine {
         let start = std::time::Instant::now();
         let mut result = PhaseResult::new("variation");
 
-        if budget == 0 || *calls_used >= overall_budget {
-            result.notes = "skipped: LLM budget is 0".into();
-            result.duration_secs = start.elapsed().as_secs_f64();
-            return Ok(result);
-        }
-        if !self.llm.is_configured() {
-            result.notes = "skipped: no LLM provider configured".into();
-            result.duration_secs = start.elapsed().as_secs_f64();
-            return Ok(result);
-        }
-
         let procedures = cortex
             .storage
             .read()
@@ -1264,7 +1335,119 @@ impl DreamEngine {
 
         let candidates = refine_candidates(&procedures);
         let candidates_total = candidates.len();
-        result.memories_processed = candidates_total;
+
+        // ---- (0) Counterfactual Fork-JEPA short-hop rollout (LLM-free, 128d latent) ----
+        // Automatically generate counterfactual `ForkBranch` hypotheses for low-fitness
+        // procedural candidates and high-PE latent states, strictly isolated from formal
+        // `memories` until HITL adjudication.
+        let mut forks_generated = 0usize;
+        {
+            let (existing_parents, high_pe_ids) = {
+                let storage = cortex.storage.read().await;
+                let existing: std::collections::HashSet<MemoryId> = storage
+                    .sqlite
+                    .list_fork_branches(Some(crate::jepa::BranchStatus::Hypothesis), 200)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| b.parent_memory_id)
+                    .collect();
+                let high_pe: Vec<(MemoryId, f32)> = storage
+                    .sqlite
+                    .list_recent_latent_states(100)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| {
+                        let pe = r.pe_score?;
+                        if pe.is_finite() && pe >= crate::hope::curiosity::BLINDSPOT_MIN_PE {
+                            Some((r.memory_id, pe))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                (existing, high_pe)
+            };
+
+            let mut fork_targets: Vec<(MemoryId, String, String)> = Vec::new();
+            let mut seen_targets = existing_parents;
+
+            for &idx in &candidates {
+                if fork_targets.len() >= 4 {
+                    break;
+                }
+                let parent = &procedures[idx];
+                if seen_targets.insert(parent.id.clone()) {
+                    let snippet = truncate_chars(&parent.content, 48);
+                    fork_targets.push((
+                        parent.id.clone(),
+                        format!("conservative refinement: {snippet}"),
+                        format!("exploratory alternative: {snippet}"),
+                    ));
+                }
+            }
+            for (mem_id, pe) in high_pe_ids {
+                if fork_targets.len() >= 4 {
+                    break;
+                }
+                if seen_targets.insert(mem_id.clone()) {
+                    fork_targets.push((
+                        mem_id,
+                        format!("stabilize high-PE trajectory (PE={pe:.2})"),
+                        format!("explore counterfactual branch (PE={pe:.2})"),
+                    ));
+                }
+            }
+
+            let now = Utc::now();
+            for (parent_id, cond_a, cond_b) in fork_targets {
+                if let Ok(z0) = cortex.resolve_memory_latent_128(&parent_id).await
+                    && let Ok(branches) = crate::jepa::fork::rollout_counterfactual(
+                        &parent_id,
+                        &z0,
+                        &cortex.fast_matrix,
+                        &cond_a,
+                        &cond_b,
+                        now,
+                    )
+                {
+                    let storage = cortex.storage.read().await;
+                    for branch in branches {
+                        if storage.sqlite.upsert_fork_branch(&branch).await.is_ok() {
+                            forks_generated += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if budget == 0 || *calls_used >= overall_budget {
+            result.memories_processed = candidates_total + forks_generated;
+            result.notes = if forks_generated > 0 {
+                format!(
+                    "generated {forks_generated} counterfactual fork hypotheses (LLM refinement skipped: budget is 0)"
+                )
+            } else {
+                "skipped: LLM budget is 0".into()
+            };
+            result.duration_secs = start.elapsed().as_secs_f64();
+            return Ok(result);
+        }
+        if !self.llm.is_configured() {
+            result.memories_processed = candidates_total + forks_generated;
+            result.notes = if forks_generated > 0 {
+                format!(
+                    "generated {forks_generated} counterfactual fork hypotheses (LLM refinement skipped: no LLM provider configured)"
+                )
+            } else {
+                "skipped: no LLM provider configured".into()
+            };
+            result.duration_secs = start.elapsed().as_secs_f64();
+            return Ok(result);
+        }
+
+        result.memories_processed = candidates_total + forks_generated;
 
         // Reserve roughly half the phase budget for the merge pass (b) so a
         // refinement-heavy brain still recombines — mirrors schema_formation.
@@ -1281,6 +1464,9 @@ impl DreamEngine {
 
             let prompt = PROMPT_REFINE_PROCEDURE
                 .replace("{procedure}", truncate_chars(&parent.content, 400));
+            *calls_used += 1;
+            result.llm_calls += 1;
+            budget_remaining -= 1;
             let resp = match self.llm.complete(SYSTEM_DREAM, &prompt).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1288,9 +1474,6 @@ impl DreamEngine {
                     continue;
                 }
             };
-            *calls_used += 1;
-            result.llm_calls += 1;
-            budget_remaining -= 1;
 
             let variant = match parse_json_object(&resp) {
                 Some(v) => v,
@@ -1390,6 +1573,9 @@ impl DreamEngine {
             let prompt = PROMPT_MERGE_PROCEDURES
                 .replace("{procedure_a}", truncate_chars(&pa.content, 300))
                 .replace("{procedure_b}", truncate_chars(&pb.content, 300));
+            *calls_used += 1;
+            result.llm_calls += 1;
+            budget_remaining -= 1;
             let resp = match self.llm.complete(SYSTEM_DREAM, &prompt).await {
                 Ok(r) => r,
                 Err(e) => {
@@ -1397,9 +1583,6 @@ impl DreamEngine {
                     continue;
                 }
             };
-            *calls_used += 1;
-            result.llm_calls += 1;
-            budget_remaining -= 1;
 
             let merged = match parse_json_object(&resp) {
                 Some(v) => v,
@@ -1493,7 +1676,12 @@ impl DreamEngine {
         result.procedures_merged = total_merged;
         result.notes = format!(
             "Refined {} of {} struggling procedures; merged {} of {} niche pairs (budget used: {}/{})",
-            total_mutated, candidates_total, total_merged, merge_pairs_total, result.llm_calls, budget,
+            total_mutated,
+            candidates_total,
+            total_merged,
+            merge_pairs_total,
+            result.llm_calls,
+            budget,
         );
         result.duration_secs = start.elapsed().as_secs_f64();
         Ok(result)
@@ -1598,17 +1786,16 @@ impl DreamEngine {
                 }
             }
 
-            if changed {
-                if let Err(e) = cortex
+            if changed
+                && let Err(e) = cortex
                     .storage
                     .read()
                     .await
                     .sqlite
                     .update_memory(&node)
                     .await
-                {
-                    tracing::warn!("skill_competition persist failed for {}: {e}", node.id.0);
-                }
+            {
+                tracing::warn!("skill_competition persist failed for {}: {e}", node.id.0);
             }
         }
 
@@ -1905,7 +2092,7 @@ impl DreamEngine {
                     j = rng.gen_range(0..nodes.len());
                 }
                 let (na, nb) = (&nodes[i], &nodes[j]);
-                if na.memory_type == nb.memory_type && rng.gen::<f32>() > 0.3 {
+                if na.memory_type == nb.memory_type && rng.r#gen::<f32>() > 0.3 {
                     continue;
                 }
                 let key = if na.id.0 < nb.id.0 {
@@ -1948,43 +2135,41 @@ impl DreamEngine {
                 .replace("{memory_b}", truncate_chars(&node_b.content, 300));
 
             evaluated_pairs.insert(canonical_pair_key(&node_a.id.0, &node_b.id.0));
+            *calls_used += 1;
+            result.llm_calls += 1;
+            budget_remaining -= 1;
+            pairs_checked += 1;
             match self.llm.complete(SYSTEM_DREAM, &prompt).await {
                 Ok(resp) => {
-                    *calls_used += 1;
-                    result.llm_calls += 1;
-                    budget_remaining -= 1;
-                    pairs_checked += 1;
+                    if let Some(conn) = parse_json_object(&resp)
+                        && conn["connected"].as_bool().unwrap_or(false)
+                    {
+                        let weight =
+                            (conn["weight"].as_f64().unwrap_or(0.4) as f32).clamp(0.1, 0.9);
 
-                    if let Some(conn) = parse_json_object(&resp) {
-                        if conn["connected"].as_bool().unwrap_or(false) {
-                            let weight =
-                                (conn["weight"].as_f64().unwrap_or(0.4) as f32).clamp(0.1, 0.9);
-
-                            if weight >= REM_MIN_CONN_STRENGTH {
-                                let link_type =
-                                    match conn["link_type"].as_str().unwrap_or("semantic") {
-                                        "causal" => LinkType::Causal,
-                                        "supports" => LinkType::Supports,
-                                        "contradicts" => LinkType::Contradicts,
-                                        _ => LinkType::Semantic,
-                                    };
-                                let now = Utc::now();
-                                let link = AssociativeLink {
-                                    source_id: node_a.id.clone(),
-                                    target_id: node_b.id.clone(),
-                                    link_type,
-                                    weight,
-                                    created_at: now,
-                                    last_traversed: Some(now),
-                                    traversal_count: 0,
-                                };
-                                if cortex
-                                    .associate(node_a.id.clone(), node_b.id.clone(), link)
-                                    .await
-                                    .is_ok()
-                                {
-                                    links_created += 1;
-                                }
+                        if weight >= REM_MIN_CONN_STRENGTH {
+                            let link_type = match conn["link_type"].as_str().unwrap_or("semantic") {
+                                "causal" => LinkType::Causal,
+                                "supports" => LinkType::Supports,
+                                "contradicts" => LinkType::Contradicts,
+                                _ => LinkType::Semantic,
+                            };
+                            let now = Utc::now();
+                            let link = AssociativeLink {
+                                source_id: node_a.id.clone(),
+                                target_id: node_b.id.clone(),
+                                link_type,
+                                weight,
+                                created_at: now,
+                                last_traversed: Some(now),
+                                traversal_count: 0,
+                            };
+                            if cortex
+                                .associate(node_a.id.clone(), node_b.id.clone(), link)
+                                .await
+                                .is_ok()
+                            {
+                                links_created += 1;
                             }
                         }
                     }
@@ -2090,19 +2275,19 @@ fn parse_json_array(text: &str) -> Option<Vec<serde_json::Value>> {
 
 fn parse_json_object(text: &str) -> Option<serde_json::Value> {
     let cleaned = strip_fences(text);
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-        if v.is_object() {
-            return Some(v);
-        }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&cleaned)
+        && v.is_object()
+    {
+        return Some(v);
     }
     for (idx, ch) in cleaned.char_indices() {
         if ch == '{' {
             let mut stream = serde_json::Deserializer::from_str(&cleaned[idx..])
                 .into_iter::<serde_json::Value>();
-            if let Some(Ok(v)) = stream.next() {
-                if v.is_object() {
-                    return Some(v);
-                }
+            if let Some(Ok(v)) = stream.next()
+                && v.is_object()
+            {
+                return Some(v);
             }
         }
     }
@@ -2192,11 +2377,7 @@ fn outcome_stats(node: &MemoryNode) -> Option<(u32, u32)> {
     let o = node.metadata.get("outcomes")?;
     let s = o.get("successes").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let f = o.get("failures").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-    if s + f == 0 {
-        None
-    } else {
-        Some((s, f))
-    }
+    if s + f == 0 { None } else { Some((s, f)) }
 }
 
 /// 95% Wilson score interval lower bound of the success proportion for `s`
@@ -2340,7 +2521,7 @@ fn merge_candidates(procedures: &[MemoryNode]) -> Vec<(usize, usize)> {
     let fitness: Vec<Option<f32>> = procedures.iter().map(competitive_fitness).collect();
 
     // Niche = topical tag → indices of the eligible procedures carrying it.
-    let mut niches: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut niches: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, node) in procedures.iter().enumerate() {
         if fitness[i].is_none() {
             continue;
@@ -2364,22 +2545,25 @@ fn merge_candidates(procedures: &[MemoryNode]) -> Vec<(usize, usize)> {
             continue;
         }
 
-        // Rank the niche by fitness, descending.
+        // Rank the niche by fitness DESC, deterministic tie-break on created_at ASC, id ASC.
         let mut ranked = members.clone();
         ranked.sort_by(|&a, &b| {
-            fitness[b]
-                .unwrap()
-                .partial_cmp(&fitness[a].unwrap())
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let fa = fitness[a].unwrap_or(0.0);
+            let fb = fitness[b].unwrap_or(0.0);
+            fb.total_cmp(&fa)
+                .then_with(|| procedures[a].created_at.cmp(&procedures[b].created_at))
+                .then_with(|| procedures[a].id.0.cmp(&procedures[b].id.0))
         });
 
-        let best = ranked[0];
-        if fitness[best].unwrap() < MERGE_FITNESS_FLOOR {
+        let Some(&best) = ranked.first() else {
+            continue;
+        };
+        if fitness[best].unwrap_or(0.0) < MERGE_FITNESS_FLOOR {
             continue;
         }
         // Best partner that is also proven and not a near-duplicate of the best.
         let partner = ranked.iter().skip(1).copied().find(|&idx| {
-            fitness[idx].unwrap() >= MERGE_FITNESS_FLOOR
+            fitness[idx].unwrap_or(0.0) >= MERGE_FITNESS_FLOOR
                 && !same_prefix(&procedures[best].content, &procedures[idx].content)
         });
 
@@ -2424,7 +2608,7 @@ fn compute_competition_verdicts(procedures: &[MemoryNode]) -> CompetitionVerdict
     let fitness: Vec<Option<f32>> = procedures.iter().map(competitive_fitness).collect();
 
     // Niche = topical tag → indices of the eligible procedures carrying it.
-    let mut niches: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut niches: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, node) in procedures.iter().enumerate() {
         if fitness[i].is_none() {
             continue;
@@ -2447,24 +2631,25 @@ fn compute_competition_verdicts(procedures: &[MemoryNode]) -> CompetitionVerdict
         }
         niches_contested += 1;
 
-        // Champion = highest fitness in the niche (ties keep the first seen).
-        let champion = *members
-            .iter()
-            .max_by(|&&a, &&b| {
-                fitness[a]
-                    .unwrap()
-                    .partial_cmp(&fitness[b].unwrap())
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .unwrap();
+        // Champion = highest fitness in the niche; deterministic tie-break on
+        // `created_at ASC`, then `id ASC` (older established procedure wins ties).
+        let Some(&champion) = members.iter().max_by(|&&a, &&b| {
+            let fa = fitness[a].unwrap_or(0.0);
+            let fb = fitness[b].unwrap_or(0.0);
+            fa.total_cmp(&fb)
+                .then_with(|| procedures[b].created_at.cmp(&procedures[a].created_at))
+                .then_with(|| procedures[b].id.0.cmp(&procedures[a].id.0))
+        }) else {
+            continue;
+        };
         won_any[champion] = true;
 
-        let champ_fit = fitness[champion].unwrap();
+        let champ_fit = fitness[champion].unwrap_or(0.0);
         for &idx in members {
             if idx == champion {
                 continue;
             }
-            if champ_fit - fitness[idx].unwrap() > COMPETITION_MARGIN {
+            if champ_fit - fitness[idx].unwrap_or(0.0) > COMPETITION_MARGIN {
                 dominated[idx] = true;
             }
         }
@@ -2608,8 +2793,8 @@ async fn train_associative_jepa(
     use crate::{
         config::EMBEDDING_DIM,
         jepa::{
-            train_epochs, AssociativeJepaState, JepaModelRecord, MicroJepaPredictor,
-            TransitionCondition, ARCH_VERSION_ASSOCIATIVE, MODEL_KEY_ASSOCIATIVE,
+            ARCH_VERSION_ASSOCIATIVE, AssociativeJepaState, JepaModelRecord, MODEL_KEY_ASSOCIATIVE,
+            MicroJepaPredictor, TransitionCondition, train_epochs,
         },
         storage::vector::cosine,
     };
@@ -2780,7 +2965,7 @@ async fn discover_jepa_rem_candidates(
     hyper_associative: bool,
 ) -> Result<Vec<(MemoryId, MemoryId)>> {
     use crate::{
-        jepa::{l2_normalize_checked, TransitionCondition},
+        jepa::{TransitionCondition, l2_normalize_checked},
         storage::vector::cosine,
     };
 
@@ -2941,8 +3126,8 @@ async fn train_cerebellum_jepa(
     use crate::{
         config::EMBEDDING_DIM,
         jepa::{
-            train_cerebellum_epochs, CerebellumJepaState, CerebellumPredictor, JepaModelRecord,
-            ARCH_VERSION_CEREBELLUM, MODEL_KEY_CEREBELLUM,
+            ARCH_VERSION_CEREBELLUM, CerebellumJepaState, CerebellumPredictor, JepaModelRecord,
+            MODEL_KEY_CEREBELLUM, train_cerebellum_epochs,
         },
     };
 
@@ -3030,9 +3215,9 @@ async fn train_vision_bridge_jepa(
     use crate::{
         config::EMBEDDING_DIM,
         jepa::{
-            train_vision_bridge_epochs, JepaModelRecord, VisionBridgeJepaState,
-            VisionBridgePredictor, ARCH_VERSION_VISION_BRIDGE, CLIP_EMBEDDING_DIM,
-            MODEL_KEY_VISION_BRIDGE,
+            ARCH_VERSION_VISION_BRIDGE, CLIP_EMBEDDING_DIM, JepaModelRecord,
+            MODEL_KEY_VISION_BRIDGE, VisionBridgeJepaState, VisionBridgePredictor,
+            train_vision_bridge_epochs,
         },
     };
 
@@ -3113,14 +3298,498 @@ async fn train_vision_bridge_jepa(
     Ok(Some((n_pairs, steps_run, final_loss)))
 }
 
+/// Shadow model key for two-stage `associative_v1` offline training.
+pub const MODEL_KEY_ASSOCIATIVE_SHADOW: &str = "associative_v1_shadow";
+
+/// Outcome summary of a Wave 2 two-stage training + Shadow Gate promotion attempt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShadowGateReport {
+    pub promoted: bool,
+    pub train_samples: usize,
+    pub holdout_samples: usize,
+    pub stage_a_steps: u64,
+    pub stage_b_steps: u64,
+    pub shadow_pe_bp: u32,
+    pub active_pe_bp: u32,
+    pub shadow_rank_bp: u32,
+    pub active_rank_bp: u32,
+    pub l5_false_amplifications: u32,
+    pub new_proj_version: u32,
+}
+
+/// Evaluate a candidate shadow projector + associative predictor against the active pair
+/// using `cerebro_math::shadow_gate::should_promote_shadow_bp(...)`, and ONLY when `true`
+/// atomically promote shadow -> active in SQLite, bump `proj_version`, reset `fast_matrix`,
+/// and clear stale 128d latents in `PureVecIndex`.
+#[allow(clippy::too_many_arguments)]
+pub async fn evaluate_and_promote_shadow(
+    cortex: &Arc<CerebroCortex>,
+    shadow_proj: crate::jepa::LatentProjector,
+    shadow_proj_loss: f32,
+    shadow_proj_steps: u64,
+    shadow_assoc: Option<crate::jepa::MicroJepaPredictor>,
+    shadow_assoc_loss: f32,
+    shadow_assoc_steps: u64,
+    shadow_pe_bp: u32,
+    active_pe_bp: u32,
+    shadow_rank_bp: u32,
+    active_rank_bp: u32,
+    l5_false_amplifications: u32,
+    train_samples: usize,
+    holdout_samples: usize,
+    stage_a_steps: u64,
+    stage_b_steps: u64,
+) -> Result<ShadowGateReport> {
+    use crate::{
+        config::EMBEDDING_DIM,
+        jepa::{
+            ARCH_VERSION_ASSOCIATIVE, AssociativeJepaState, JepaModelRecord, MODEL_KEY_ASSOCIATIVE,
+            MODEL_KEY_PROJECTOR, MODEL_KEY_PROJECTOR_SHADOW, ProjectorState,
+        },
+        storage::sqlite::FastMatrixRecord,
+    };
+
+    let old_proj_version = cortex.projector.load().map(|p| p.proj_version).unwrap_or(0);
+    let promoted = cerebro_math::shadow_gate::should_promote_shadow_bp(
+        shadow_pe_bp,
+        active_pe_bp,
+        shadow_rank_bp,
+        active_rank_bp,
+        l5_false_amplifications,
+    );
+
+    if !promoted {
+        return Ok(ShadowGateReport {
+            promoted: false,
+            train_samples,
+            holdout_samples,
+            stage_a_steps,
+            stage_b_steps,
+            shadow_pe_bp,
+            active_pe_bp,
+            shadow_rank_bp,
+            active_rank_bp,
+            l5_false_amplifications,
+            new_proj_version: old_proj_version,
+        });
+    }
+
+    let new_proj_version = old_proj_version.saturating_add(1);
+    let embed_model_id = cortex.active_embed_model_id();
+    let now = Utc::now();
+    let now_str = now.to_rfc3339();
+
+    let proj_rec = JepaModelRecord {
+        model_key: MODEL_KEY_PROJECTOR.to_string(),
+        embed_model_id: embed_model_id.clone(),
+        embed_dim: EMBEDDING_DIM,
+        arch_version: new_proj_version,
+        step_count: shadow_proj_steps,
+        ema_loss: shadow_proj_loss,
+        ema_surprise: 0.0,
+        var_surprise: 0.0,
+        weights_blob: shadow_proj.to_cjep_bytes(),
+        updated_at: now_str.clone(),
+    };
+
+    let mut active_records = vec![proj_rec];
+    if let Some(ref assoc) = shadow_assoc {
+        active_records.push(JepaModelRecord {
+            model_key: MODEL_KEY_ASSOCIATIVE.to_string(),
+            embed_model_id: embed_model_id.clone(),
+            embed_dim: EMBEDDING_DIM,
+            arch_version: ARCH_VERSION_ASSOCIATIVE,
+            step_count: shadow_assoc_steps,
+            ema_loss: shadow_assoc_loss,
+            ema_surprise: 0.35,
+            var_surprise: 0.04,
+            weights_blob: assoc.to_cjep_bytes(),
+            updated_at: now_str.clone(),
+        });
+    }
+
+    // 1. Atomic SQLite promotion transaction (active upsert + shadow cleanup + invalidate stale vec_128).
+    {
+        let storage = cortex.storage.read().await;
+        storage
+            .sqlite
+            .promote_shadow_models_tx(
+                &active_records,
+                &[MODEL_KEY_PROJECTOR_SHADOW, MODEL_KEY_ASSOCIATIVE_SHADOW],
+            )
+            .await?;
+        storage.sqlite.vec_index().clear_latents();
+    }
+
+    // 2. Publish wait-free projector + associative snapshots & reset fast_matrix on coordinate shift.
+    cortex.publish_projector(ProjectorState {
+        projector: shadow_proj,
+        embed_model_id: embed_model_id.clone(),
+        proj_version: new_proj_version,
+        step_count: shadow_proj_steps,
+        ema_loss: shadow_proj_loss,
+    });
+    if let Some(assoc) = shadow_assoc {
+        cortex
+            .publish_associative_jepa(AssociativeJepaState {
+                predictor: assoc,
+                embed_model_id: embed_model_id.clone(),
+                step_count: shadow_assoc_steps,
+                ema_loss: shadow_assoc_loss,
+                ema_surprise: 0.35,
+                var_surprise: 0.04,
+                eff_batch_size: 64,
+                updated_at: Some(now_str),
+            })
+            .await;
+    }
+
+    let _archived = cortex
+        .fast_matrix
+        .reset_on_coordinate_shift(embed_model_id.clone(), new_proj_version);
+    let fm_snap = cortex.fast_matrix.snapshot();
+    let fm_rec = FastMatrixRecord {
+        agent_id: "__global__".to_string(),
+        embed_model_id,
+        proj_version: new_proj_version,
+        matrix_blob: fm_snap.weights_to_le_bytes(),
+        momentum_blob: fm_snap.momentum_to_le_bytes(),
+        step_count: fm_snap.step_count,
+        energy_norm: fm_snap.energy_norm,
+        updated_at: now,
+    };
+    cortex
+        .storage
+        .read()
+        .await
+        .sqlite
+        .save_fast_matrix(&fm_rec)
+        .await?;
+
+    Ok(ShadowGateReport {
+        promoted: true,
+        train_samples,
+        holdout_samples,
+        stage_a_steps,
+        stage_b_steps,
+        shadow_pe_bp,
+        active_pe_bp,
+        shadow_rank_bp,
+        active_rank_bp,
+        l5_false_amplifications,
+        new_proj_version,
+    })
+}
+
+/// Chronological 80/20 two-stage offline training + Fail-Closed Shadow Gate promotion.
+///
+/// - Stage A: `turn_transition` pretraining of `tc_lewm_projector_shadow` + `associative_v1_shadow`.
+/// - Stage B: `action_outcome` fine-tuning of `associative_v1_shadow`.
+/// - Holdout Gate: evaluates PE (bp), effective rank (bp), and L5 anti-hallucination regression
+///   on the chronological 20% suffix (never shuffled across time) via
+///   `cerebro_math::shadow_gate::should_promote_shadow_bp`.
+pub async fn train_two_stage_with_shadow_gate(
+    _scope: &VisibilityScope,
+    cortex: &Arc<CerebroCortex>,
+) -> Result<Option<ShadowGateReport>> {
+    use crate::{
+        config::EMBEDDING_DIM,
+        jepa::{
+            ARCH_VERSION_ASSOCIATIVE, ARCH_VERSION_PROJECTOR, JepaModelRecord, LatentProjector,
+            MODEL_KEY_PROJECTOR_SHADOW, MicroJepaPredictor, PROJECTOR_IN_DIM, TransitionCondition,
+            effective_rank_bp,
+            loss::{
+                TrainSample, TwoStageSchedule, evaluate_mean_pe, scale_sample_weights,
+                split_chronological_80_20, train_epochs,
+            },
+            train_projector_epochs,
+        },
+    };
+
+    const MIN_CHRONO_SAMPLES: usize = 12;
+
+    let trajectories = cortex
+        .storage
+        .read()
+        .await
+        .sqlite
+        .list_training_trajectories_chronological(None, 2048)
+        .await?;
+    if trajectories.len() < MIN_CHRONO_SAMPLES {
+        return Ok(None);
+    }
+
+    let mut needed_ids: Vec<MemoryId> = Vec::with_capacity(trajectories.len() * 2);
+    let mut seen_ids: HashSet<MemoryId> = HashSet::new();
+    for rec in &trajectories {
+        if seen_ids.insert(rec.memory_id.clone()) {
+            needed_ids.push(rec.memory_id.clone());
+        }
+        if let Some(ref prev) = rec.prev_mem_id
+            && seen_ids.insert(prev.clone())
+        {
+            needed_ids.push(prev.clone());
+        }
+    }
+
+    let emb_map = cortex
+        .storage
+        .read()
+        .await
+        .sqlite
+        .get_embeddings_by_ids(&needed_ids, EMBEDDING_DIM)
+        .await?;
+
+    let mut all_vecs_384: Vec<[f32; PROJECTOR_IN_DIM]> = Vec::new();
+    let mut stage_a_samples: Vec<TrainSample> = Vec::new();
+    let mut stage_b_samples: Vec<TrainSample> = Vec::new();
+
+    for rec in &trajectories {
+        let Some(cur_raw) = emb_map.get(&rec.memory_id) else {
+            continue;
+        };
+        if let Ok(arr384) = <[f32; PROJECTOR_IN_DIM]>::try_from(cur_raw.as_slice()) {
+            all_vecs_384.push(arr384);
+        }
+        if let Some(ref prev_id) = rec.prev_mem_id
+            && let Some(prev_raw) = emb_map.get(prev_id)
+        {
+            let is_action = rec.track_type == "action_outcome";
+            let cond = if is_action {
+                TransitionCondition::ProceduralEffect
+            } else {
+                TransitionCondition::TemporalNext
+            };
+            if let Some(sample) =
+                TrainSample::sanitized(prev_raw, cond, cur_raw, 1.0, EMBEDDING_DIM)
+            {
+                if is_action {
+                    stage_b_samples.push(sample);
+                } else {
+                    stage_a_samples.push(sample);
+                }
+            }
+        }
+    }
+
+    if all_vecs_384.len() < MIN_CHRONO_SAMPLES || stage_a_samples.len() < 10 {
+        return Ok(None);
+    }
+
+    let active_proj = cortex.projector.load().map(|p| p.projector.clone());
+    let active_assoc = cortex
+        .jepa_snapshot()
+        .associative
+        .as_ref()
+        .map(|a| a.predictor.clone());
+    let l5_gain = cortex.l5_config.apical_gain;
+    let l5_floor = cortex.l5_config.basal_floor;
+    let sched = TwoStageSchedule::default();
+
+    let trained = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (proj_train, proj_holdout) = split_chronological_80_20(&all_vecs_384);
+        let (a_train, a_holdout) = split_chronological_80_20(&stage_a_samples);
+        let (b_train, b_holdout) = split_chronological_80_20(&stage_b_samples);
+
+        // Stage A: train shadow projector + associative predictor on chronological 80% prefix.
+        let mut shadow_proj = active_proj
+            .clone()
+            .unwrap_or_else(|| LatentProjector::new(2026));
+        let proj_sum = train_projector_epochs(
+            &mut shadow_proj,
+            proj_train,
+            4,
+            3e-3,
+            1e-4,
+            0.05,
+            8,
+            64,
+            2026,
+        )?;
+
+        let mut shadow_assoc = active_assoc
+            .clone()
+            .unwrap_or_else(|| MicroJepaPredictor::new_default(2026));
+        let a_scaled = scale_sample_weights(a_train, sched.stage_a_weight_scale);
+        let stage_a_steps = train_epochs(
+            &mut shadow_assoc,
+            &a_scaled,
+            sched.stage_a_epochs,
+            sched.batch_size,
+            sched.stage_a_lr,
+            sched.weight_decay,
+            2026,
+        )
+        .map(|s| s.steps_run)
+        .unwrap_or(0);
+
+        // Stage B: fine-tune on `action_outcome` prefix when sufficient samples exist.
+        let stage_b_steps = if b_train.len() >= 8 {
+            let b_scaled = scale_sample_weights(b_train, sched.stage_b_weight_scale);
+            train_epochs(
+                &mut shadow_assoc,
+                &b_scaled,
+                sched.stage_b_epochs,
+                sched.batch_size,
+                sched.stage_b_lr,
+                sched.weight_decay,
+                4096,
+            )
+            .map(|s| s.steps_run)
+            .unwrap_or(0)
+        } else {
+            0
+        };
+
+        // Holdout evaluation strictly on chronological 20% suffix.
+        let mut holdout_pairs: Vec<TrainSample> =
+            Vec::with_capacity(a_holdout.len() + b_holdout.len());
+        holdout_pairs.extend_from_slice(a_holdout);
+        holdout_pairs.extend_from_slice(b_holdout);
+
+        let shadow_pe = evaluate_mean_pe(&shadow_assoc, &holdout_pairs);
+        let active_pe = match active_assoc {
+            Some(ref act) => evaluate_mean_pe(act, &holdout_pairs),
+            None => 1.0,
+        };
+        let shadow_pe_bp = (shadow_pe.clamp(0.0, 2.0) * 10_000.0).round() as u32;
+        let active_pe_bp = (active_pe.clamp(0.0, 2.0) * 10_000.0).round() as u32;
+
+        let mut shadow_zs = Vec::with_capacity(proj_holdout.len());
+        for x in proj_holdout {
+            if let Ok(z) = shadow_proj.forward(x) {
+                shadow_zs.push(z);
+            }
+        }
+        let shadow_rank_bp = effective_rank_bp(&shadow_zs);
+        let active_rank_bp = match active_proj {
+            Some(ref ap) => {
+                let mut act_zs = Vec::with_capacity(proj_holdout.len());
+                for x in proj_holdout {
+                    if let Ok(z) = ap.forward(x) {
+                        act_zs.push(z);
+                    }
+                }
+                effective_rank_bp(&act_zs)
+            }
+            None => 0,
+        };
+
+        // L5 anti-hallucination regression check: below-floor basal evidence must yield exact 1.0.
+        let mut l5_false_amplifications = 0u32;
+        for z in &shadow_zs {
+            let apical = crate::jepa::math_ops::dot_f32_8x(z, z).clamp(0.0, 1.0);
+            let mult = crate::activation::apical_burst_multiplier(
+                l5_floor * 0.5,
+                apical,
+                l5_gain,
+                l5_floor,
+            );
+            if mult > 1.0 {
+                l5_false_amplifications = l5_false_amplifications.saturating_add(1);
+            }
+        }
+
+        Ok((
+            shadow_proj,
+            proj_sum.final_loss,
+            proj_sum.epochs as u64,
+            shadow_assoc,
+            shadow_pe,
+            stage_a_steps,
+            stage_b_steps,
+            shadow_pe_bp,
+            active_pe_bp,
+            shadow_rank_bp,
+            active_rank_bp,
+            l5_false_amplifications,
+            a_train.len() + b_train.len(),
+            holdout_pairs.len(),
+        ))
+    })
+    .await??;
+
+    let (
+        shadow_proj,
+        proj_loss,
+        proj_steps,
+        shadow_assoc,
+        assoc_loss,
+        stage_a_steps,
+        stage_b_steps,
+        shadow_pe_bp,
+        active_pe_bp,
+        shadow_rank_bp,
+        active_rank_bp,
+        l5_false_amplifications,
+        train_samples,
+        holdout_samples,
+    ) = trained;
+
+    // Persist shadow models prior to Shadow Gate decision.
+    let now_str = Utc::now().to_rfc3339();
+    let embed_model_id = cortex.active_embed_model_id();
+    let shadow_proj_rec = JepaModelRecord {
+        model_key: MODEL_KEY_PROJECTOR_SHADOW.to_string(),
+        embed_model_id: embed_model_id.clone(),
+        embed_dim: EMBEDDING_DIM,
+        arch_version: ARCH_VERSION_PROJECTOR,
+        step_count: proj_steps,
+        ema_loss: proj_loss,
+        ema_surprise: 0.0,
+        var_surprise: 0.0,
+        weights_blob: shadow_proj.to_cjep_bytes(),
+        updated_at: now_str.clone(),
+    };
+    let shadow_assoc_rec = JepaModelRecord {
+        model_key: MODEL_KEY_ASSOCIATIVE_SHADOW.to_string(),
+        embed_model_id,
+        embed_dim: EMBEDDING_DIM,
+        arch_version: ARCH_VERSION_ASSOCIATIVE,
+        step_count: stage_a_steps.saturating_add(stage_b_steps),
+        ema_loss: assoc_loss,
+        ema_surprise: 0.35,
+        var_surprise: 0.04,
+        weights_blob: shadow_assoc.to_cjep_bytes(),
+        updated_at: now_str,
+    };
+    {
+        let storage = cortex.storage.read().await;
+        storage.sqlite.save_jepa_model(&shadow_proj_rec).await?;
+        storage.sqlite.save_jepa_model(&shadow_assoc_rec).await?;
+    }
+
+    let report = evaluate_and_promote_shadow(
+        cortex,
+        shadow_proj,
+        proj_loss,
+        proj_steps,
+        Some(shadow_assoc),
+        assoc_loss,
+        stage_a_steps.saturating_add(stage_b_steps),
+        shadow_pe_bp,
+        active_pe_bp,
+        shadow_rank_bp,
+        active_rank_bp,
+        l5_false_amplifications,
+        train_samples,
+        holdout_samples,
+        stage_a_steps,
+        stage_b_steps,
+    )
+    .await?;
+
+    Ok(Some(report))
+}
+
 #[cfg(test)]
 mod tests {
     use super::RetentionCaps;
     use super::{
-        competitive_fitness, compute_competition_verdicts, has_pending_merge, has_pending_variant,
-        is_skill_champion, is_structural_tag, merge_candidates, outcome_stats, procedure_fitness,
-        refine_candidates, retrieval_rank, topical_tag_map, truncate_chars, wilson_lower_bound,
-        CompetitionAction, SKILL_MIN_FITNESS,
+        CompetitionAction, SKILL_MIN_FITNESS, competitive_fitness, compute_competition_verdicts,
+        has_pending_merge, has_pending_variant, is_skill_champion, is_structural_tag,
+        merge_candidates, outcome_stats, procedure_fitness, refine_candidates, retrieval_rank,
+        topical_tag_map, truncate_chars, wilson_lower_bound,
     };
     use crate::config::FSRS_INITIAL_DIFFICULTY;
     use crate::models::MemoryNode;
@@ -3130,30 +3799,18 @@ mod tests {
     #[test]
     fn retention_caps_env_parse() {
         // Unset → defaults.
-        for v in [
-            "CEREBRO_RETAIN_VERSIONS",
-            "CEREBRO_RETAIN_DREAM_REPORTS",
-            "CEREBRO_RETAIN_AUDIT_ROWS",
-        ] {
-            std::env::remove_var(v);
-        }
-        assert_eq!(RetentionCaps::from_env(), RetentionCaps::DEFAULT);
+        assert_eq!(RetentionCaps::from_lookup(|_| None), RetentionCaps::DEFAULT);
 
-        // Explicit values win — including 0 (keep forever).
-        std::env::set_var("CEREBRO_RETAIN_VERSIONS", "3");
-        std::env::set_var("CEREBRO_RETAIN_DREAM_REPORTS", "0");
-        std::env::set_var("CEREBRO_RETAIN_AUDIT_ROWS", "junk"); // garbage → default
-        let caps = RetentionCaps::from_env();
+        // Explicit values win — including 0 (keep forever); garbage → default.
+        let caps = RetentionCaps::from_lookup(|k| match k {
+            "CEREBRO_RETAIN_VERSIONS" => Some("3".to_string()),
+            "CEREBRO_RETAIN_DREAM_REPORTS" => Some("0".to_string()),
+            "CEREBRO_RETAIN_AUDIT_ROWS" => Some("junk".to_string()),
+            _ => None,
+        });
         assert_eq!(caps.versions_per_memory, 3);
         assert_eq!(caps.dream_reports, 0);
         assert_eq!(caps.audit_rows, RetentionCaps::DEFAULT.audit_rows);
-        for v in [
-            "CEREBRO_RETAIN_VERSIONS",
-            "CEREBRO_RETAIN_DREAM_REPORTS",
-            "CEREBRO_RETAIN_AUDIT_ROWS",
-        ] {
-            std::env::remove_var(v);
-        }
     }
 
     fn proc(salience: f32, difficulty: f32) -> MemoryNode {
@@ -3401,6 +4058,26 @@ mod tests {
     }
 
     #[test]
+    fn exact_fitness_tie_breaks_deterministically_by_created_at_asc() {
+        let now = chrono::Utc::now();
+        let mut newer = graded_proc(&["tie"], 5, 0);
+        newer.created_at = now;
+        let mut older = graded_proc(&["tie"], 5, 0);
+        older.created_at = now - chrono::Duration::hours(2);
+
+        // Even when `newer` appears first in slice order, `older` (`created_at ASC`) wins.
+        let v = compute_competition_verdicts(&[newer.clone(), older.clone()]);
+        assert_eq!(v.niches_contested, 1);
+        assert_eq!(v.actions[0], CompetitionAction::Leave);
+        assert_eq!(v.actions[1], CompetitionAction::Champion);
+
+        // Reversed input order picks the exact same older procedure as Champion.
+        let v_rev = compute_competition_verdicts(&[older, newer]);
+        assert_eq!(v_rev.actions[0], CompetitionAction::Champion);
+        assert_eq!(v_rev.actions[1], CompetitionAction::Leave);
+    }
+
+    #[test]
     fn structural_tags_alone_form_no_niche() {
         // Sharing only the structural "procedure" marker (no topical tag) is not a
         // niche — competition must form on subject matter, not bookkeeping.
@@ -3638,15 +4315,157 @@ mod report_compat_tests {
 
     #[test]
     fn parse_json_handles_think_blocks_and_prose_braces() {
-        let obj_resp =
-            "<think>Maybe {not json} or [1,2]</think>Here is {note}: ```json\n{\"content\":\"ok\",\"tags\":[\"a\"]}\n```";
+        let obj_resp = "<think>Maybe {not json} or [1,2]</think>Here is {note}: ```json\n{\"content\":\"ok\",\"tags\":[\"a\"]}\n```";
         let parsed = super::parse_json_object(obj_resp).expect("must extract trailing object");
         assert_eq!(parsed["content"], "ok");
 
-        let arr_resp =
-            "Note [draft]:\n[{\"content\":\"use vec0 cosine\",\"source_indices\":[0],\"tags\":[\"vec\"]}]";
+        let arr_resp = "Note [draft]:\n[{\"content\":\"use vec0 cosine\",\"source_indices\":[0],\"tags\":[\"vec\"]}]";
         let arr = super::parse_json_array(arr_resp).expect("must extract valid array");
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["content"], "use vec0 cosine");
+    }
+
+    #[tokio::test]
+    async fn run_cycle_enforces_single_flight_run_lock() {
+        use std::sync::Arc;
+
+        use crate::{
+            config::Config, cortex::CerebroCortex, engines::dream::DreamEngine,
+            types::VisibilityScope,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cortex = Arc::new(
+            CerebroCortex::new(Config {
+                db_path: dir.path().join("dream_lock.db"),
+                anthropic_key: None,
+                embed_model: String::new(),
+            })
+            .await
+            .expect("open cortex"),
+        );
+
+        let engine = DreamEngine::new(None);
+        // Simulate an already-running consolidation cycle holding `run_lock`.
+        let guard = engine.run_lock.lock().await;
+        let err = engine
+            .run_cycle(VisibilityScope::global(), Arc::clone(&cortex), 0)
+            .await
+            .expect_err("overlapping run_cycle must fail closed");
+        assert!(
+            err.to_string().contains("already in progress"),
+            "unexpected error: {err}"
+        );
+        drop(guard);
+
+        // Once the single-flight guard is released, a new cycle succeeds cleanly.
+        let report = engine
+            .run_cycle(VisibilityScope::global(), cortex, 0)
+            .await
+            .expect("run_cycle after unlock must succeed");
+        assert!(report.success);
+        assert_eq!(report.total_llm_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn run_cycle_exhausts_max_llm_calls_budget_including_failed_attempts() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::{
+            config::Config,
+            cortex::CerebroCortex,
+            engines::dream::DreamEngine,
+            llm::{LlmClient, LlmProvider},
+            types::{MemoryType, VisibilityScope},
+        };
+
+        // Local mock OpenAI-compatible server that always returns HTTP 500 and counts hits.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: 35\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"forced fail\"}}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cortex = Arc::new(
+            CerebroCortex::new(Config {
+                db_path: dir.path().join("dream_budget.db"),
+                anthropic_key: None,
+                embed_model: String::new(),
+            })
+            .await
+            .expect("open cortex"),
+        );
+
+        // Seed 5 distinct topical clusters (each of size 3 == CLUSTER_MIN_SIZE) so
+        // Phase 2 wants 5 LLM calls, exceeding `max_llm_calls = 2`.
+        let scope = VisibilityScope::global();
+        for cluster in 0..5 {
+            let tag = format!("topic_{cluster}");
+            for item in 0..3 {
+                cortex
+                    .remember(
+                        format!("Cluster {cluster} memory item {item} with sufficient detail"),
+                        Some(MemoryType::Episodic),
+                        Some(vec![tag.clone()]),
+                        Some(0.7),
+                        scope.clone(),
+                    )
+                    .await
+                    .expect("remember seed memory");
+            }
+        }
+
+        let engine = DreamEngine {
+            llm: LlmClient::new(LlmProvider::OpenAiCompat {
+                base_url: format!("http://{addr}/v1"),
+                api_key: None,
+                model: "test-model".to_string(),
+            }),
+            run_lock: tokio::sync::Mutex::new(()),
+        };
+
+        // Budget = 0 must skip all LLM phases with zero HTTP calls.
+        let zero_report = engine
+            .run_cycle(scope.clone(), Arc::clone(&cortex), 0)
+            .await
+            .expect("budget=0 cycle");
+        assert_eq!(zero_report.total_llm_calls, 0);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Budget = 2 must count failed HTTP 500 attempts and halt at exactly 2 calls.
+        let report = engine
+            .run_cycle(scope, cortex, 2)
+            .await
+            .expect("budget=2 cycle");
+        assert_eq!(
+            report.total_llm_calls, 2,
+            "failed LLM attempts must consume max_llm_calls budget"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "server must receive at most max_llm_calls requests"
+        );
+
+        server.abort();
     }
 }

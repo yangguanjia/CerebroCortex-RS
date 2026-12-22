@@ -1,12 +1,14 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 
 use super::{
-    row::{enum_to_str, row_to_raw, SELECT_COLS},
     ListFilter, SqliteStore,
+    row::{SELECT_COLS, enum_to_str, row_to_raw},
 };
 use crate::{
     models::MemoryNode,
@@ -21,30 +23,23 @@ impl SqliteStore {
         let tx = conn.transaction()?;
 
         // R-36 / M-03: SQLite `INSERT OR REPLACE` deletes a conflicting row without
-        // firing `AFTER DELETE` triggers when `recursive_triggers` is off, and
-        // `memory_vectors` (`vec0`) has no trigger/FK (`CB-005`). Evict any prior
-        // FTS + vec0 entries inside the same transaction before replacing.
+        // firing `AFTER DELETE` triggers when `recursive_triggers` is off. Evict any
+        // prior FTS entry inside the same transaction before replacing.
         tx.execute(
             "INSERT INTO memories_fts(memories_fts, rowid, id, content, tags) \
              SELECT 'delete', rowid, id, content, tags FROM memories \
              WHERE id = ?1 AND deleted_at IS NULL",
             params![node.id.0],
         )?;
-        if self.vec_available {
-            tx.execute(
-                "DELETE FROM memory_vectors WHERE rowid IN \
-                 (SELECT rowid FROM memories WHERE id = ?1)",
-                params![node.id.0],
-            )?;
-        }
 
         tx.execute(
             "INSERT OR REPLACE INTO memories \
              (id, content, memory_type, layer, salience, tags, agent_id, visibility, \
               thread_id, emotional_valence, emotional_intensity, \
               created_at, updated_at, access_count, access_times, \
-              fsrs_stability, fsrs_difficulty, fsrs_last_review, metadata) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+              fsrs_stability, fsrs_difficulty, fsrs_last_review, metadata, \
+              valid_from, valid_to, superseded_by) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
             params![
                 node.id.0,
                 node.content,
@@ -68,10 +63,122 @@ impl SqliteStore {
                 node.strength.difficulty as f64,
                 node.strength.last_review.map(|t| t.to_rfc3339()),
                 serde_json::to_string(&node.metadata)?,
+                node.valid_from.to_rfc3339(),
+                node.valid_to.map(|t| t.to_rfc3339()),
+                node.superseded_by.as_ref().map(|id| &id.0),
             ],
         )?;
         tx.commit()?;
+        drop(conn);
+        // `INSERT OR REPLACE` resets `embedding` to NULL; evict stale vector if any.
+        self.vec_index.remove(&node.id);
         Ok(())
+    }
+
+    /// Atomic `A > C` sovereign supersede transaction:
+    /// 1. Marks `old_id` with `valid_to = now`, `superseded_by = new_node.id` (write-scope checked);
+    /// 2. Inserts `new_node` (`valid_from = now`, `valid_to = NULL`, `superseded_by = NULL`);
+    /// 3. Creates a `Contradicts` link (`new_node.id -> old_id`, weight `1.0`);
+    /// 4. Appends an `audit_log` entry (`action = "sovereign_supersede"`).
+    ///
+    /// After commit, removes `old_id` from `PureVecIndex` so it is excluded from active ANN search.
+    pub async fn sovereign_supersede_tx(
+        &self,
+        old_id: &MemoryId,
+        new_node: &MemoryNode,
+        now: chrono::DateTime<Utc>,
+        actor: &str,
+        details: Option<&str>,
+        scope: &VisibilityScope,
+    ) -> Result<crate::models::AssociativeLink> {
+        let (scope_sql, scope_params) = scope.write_sql_filter();
+        let now_str = now.to_rfc3339();
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction()?;
+
+        let updated = {
+            let sql = format!(
+                "UPDATE memories SET valid_to = ?, superseded_by = ?, updated_at = ? \
+                 WHERE id = ? AND deleted_at IS NULL AND {scope_sql}"
+            );
+            let mut dp: Vec<&dyn rusqlite::ToSql> =
+                vec![&now_str, &new_node.id.0, &now_str, &old_id.0];
+            for s in &scope_params {
+                dp.push(s);
+            }
+            tx.execute(&sql, dp.as_slice())?
+        };
+        if updated == 0 {
+            anyhow::bail!(
+                "sovereign_supersede refused: memory {} not found, deleted, or not writable by caller",
+                old_id.0
+            );
+        }
+
+        tx.execute(
+            "INSERT INTO memories \
+             (id, content, memory_type, layer, salience, tags, agent_id, visibility, \
+              thread_id, emotional_valence, emotional_intensity, \
+              created_at, updated_at, access_count, access_times, \
+              fsrs_stability, fsrs_difficulty, fsrs_last_review, metadata, \
+              valid_from, valid_to, superseded_by) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+            params![
+                new_node.id.0,
+                new_node.content,
+                enum_to_str(&new_node.memory_type)?,
+                enum_to_str(&new_node.layer)?,
+                new_node.salience as f64,
+                serde_json::to_string(&new_node.tags)?,
+                new_node.agent_id.as_ref().map(|a| &a.0),
+                enum_to_str(&new_node.visibility)?,
+                new_node.thread_id,
+                new_node
+                    .emotional_valence
+                    .as_ref()
+                    .map(enum_to_str)
+                    .transpose()?,
+                new_node.emotional_intensity as f64,
+                new_node.created_at.to_rfc3339(),
+                new_node.updated_at.to_rfc3339(),
+                new_node.access_count as i64,
+                serde_json::to_string(&new_node.access_times)?,
+                new_node.strength.stability as f64,
+                new_node.strength.difficulty as f64,
+                new_node.strength.last_review.map(|t| t.to_rfc3339()),
+                serde_json::to_string(&new_node.metadata)?,
+                new_node.valid_from.to_rfc3339(),
+                new_node.valid_to.map(|t| t.to_rfc3339()),
+                new_node.superseded_by.as_ref().map(|id| &id.0),
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO links \
+             (source_id, target_id, link_type, weight, created_at, last_traversed, traversal_count) \
+             VALUES (?1, ?2, 'contradicts', 1.0, ?3, NULL, 0)",
+            params![new_node.id.0, old_id.0, now_str],
+        )?;
+
+        tx.execute(
+            "INSERT INTO audit_log (timestamp, agent_id, action, memory_id, details) \
+             VALUES (?1, ?2, 'sovereign_supersede', ?3, ?4)",
+            params![now_str, actor, new_node.id.0, details],
+        )?;
+
+        tx.commit()?;
+        drop(conn);
+
+        self.vec_index.remove(old_id);
+
+        let mut link = crate::models::AssociativeLink::new(
+            new_node.id.clone(),
+            old_id.clone(),
+            crate::types::LinkType::Contradicts,
+            1.0,
+        );
+        link.created_at = now;
+        Ok(link)
     }
 
     pub async fn get_memory(
@@ -79,7 +186,7 @@ impl SqliteStore {
         id: &MemoryId,
         scope: &VisibilityScope,
     ) -> Result<Option<MemoryNode>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT {SELECT_COLS} FROM memories \
@@ -111,7 +218,7 @@ impl SqliteStore {
         if tags.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let placeholders = vec!["?"; tags.len()].join(", ");
         let sql = format!(
@@ -152,7 +259,7 @@ impl SqliteStore {
         if concepts.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let placeholders = vec!["?"; concepts.len()].join(", ");
         let sql = format!(
@@ -200,7 +307,7 @@ impl SqliteStore {
         scope: &VisibilityScope,
         limit: usize,
     ) -> Result<Vec<(MemoryId, f32)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT id, emotional_intensity FROM memories \
@@ -230,7 +337,7 @@ impl SqliteStore {
 
     /// Live memories with no live-endpoint link at all, oldest first.
     pub async fn list_linkless_memory_ids(&self, limit: usize) -> Result<Vec<MemoryId>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT m.id FROM memories m WHERE m.deleted_at IS NULL AND NOT EXISTS (
                 SELECT 1 FROM links l
@@ -251,7 +358,7 @@ impl SqliteStore {
 
     /// Live memories with no stored embedding vector, oldest first.
     pub async fn list_missing_embeddings(&self, limit: usize) -> Result<Vec<(MemoryId, String)>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, content FROM memories \
              WHERE embedding IS NULL AND deleted_at IS NULL \
@@ -268,7 +375,7 @@ impl SqliteStore {
     }
 
     /// Soft-delete a memory, enforcing write-ownership (`C-06`) and evicting its
-    /// `memory_vectors` row (`H-04`) in the same transaction (`M-03`).
+    /// vector from `PureVecIndex` (`H-04`) once committed (`M-03`).
     pub async fn delete_memory(&self, id: &MemoryId, scope: &VisibilityScope) -> Result<bool> {
         let (scope_sql, scope_params) = scope.write_sql_filter();
         let mut conn = self.conn.lock().await;
@@ -284,14 +391,11 @@ impl SqliteStore {
             }
             tx.execute(&sql, dp.as_slice())?
         };
-        if changed > 0 && self.vec_available {
-            tx.execute(
-                "DELETE FROM memory_vectors WHERE rowid IN \
-                 (SELECT rowid FROM memories WHERE id = ?1)",
-                params![id.0],
-            )?;
-        }
         tx.commit()?;
+        drop(conn);
+        if changed > 0 {
+            self.vec_index.remove(id);
+        }
         Ok(changed > 0)
     }
 
@@ -316,25 +420,25 @@ impl SqliteStore {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        if let Some((old_content, old_tags, old_salience, old_visibility)) = prior {
-            if old_content != node.content {
-                tx.execute(
-                    "INSERT INTO memory_versions \
-                     (memory_id, content, tags_json, salience, visibility, \
-                      edited_by, edited_at, change_note) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        node.id.0,
-                        old_content,
-                        old_tags,
-                        old_salience,
-                        old_visibility,
-                        edited_by,
-                        Utc::now().to_rfc3339(),
-                        change_note,
-                    ],
-                )?;
-            }
+        if let Some((old_content, old_tags, old_salience, old_visibility)) = prior
+            && old_content != node.content
+        {
+            tx.execute(
+                "INSERT INTO memory_versions \
+                 (memory_id, content, tags_json, salience, visibility, \
+                  edited_by, edited_at, change_note) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    node.id.0,
+                    old_content,
+                    old_tags,
+                    old_salience,
+                    old_visibility,
+                    edited_by,
+                    Utc::now().to_rfc3339(),
+                    change_note,
+                ],
+            )?;
         }
         tx.execute(
             "UPDATE memories SET \
@@ -405,7 +509,7 @@ impl SqliteStore {
         scope: &VisibilityScope,
         filter: &ListFilter,
     ) -> Result<Vec<MemoryNode>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let type_str: Option<String> = filter.memory_type.as_ref().map(enum_to_str).transpose()?;
         let deleted_clause = if filter.include_deleted {
@@ -418,21 +522,10 @@ impl SqliteStore {
         } else {
             ""
         };
-        let since_str = filter.since.map(|dt| dt.to_rfc3339());
-        let since_clause = if since_str.is_some() {
-            "AND julianday(created_at) >= julianday(?) - 0.00002"
-        } else {
-            ""
-        };
-        let order_clause = if since_str.is_some() {
-            "ORDER BY created_at DESC"
-        } else {
-            "ORDER BY salience DESC, created_at DESC"
-        };
         let sql = format!(
             "SELECT {SELECT_COLS} FROM memories \
-             WHERE {scope_sql} {deleted_clause} {type_clause} {since_clause} \
-             {order_clause} \
+             WHERE {scope_sql} {deleted_clause} {type_clause} \
+             ORDER BY salience DESC, created_at DESC \
              LIMIT ? OFFSET ?"
         );
         let limit_val = filter.limit as i64;
@@ -445,9 +538,6 @@ impl SqliteStore {
         if let Some(ref ts) = type_str {
             dyn_params.push(ts);
         }
-        if let Some(ref ss) = since_str {
-            dyn_params.push(ss);
-        }
         dyn_params.push(&limit_val);
         dyn_params.push(&offset_val);
 
@@ -455,13 +545,7 @@ impl SqliteStore {
         let rows = stmt.query_map(dyn_params.as_slice(), row_to_raw)?;
         let mut results = Vec::new();
         for row in rows {
-            let node = row?.into_memory_node()?;
-            if let Some(cutoff) = filter.since {
-                if node.created_at <= cutoff {
-                    continue;
-                }
-            }
-            results.push(node);
+            results.push(row?.into_memory_node()?);
         }
         Ok(results)
     }
@@ -477,7 +561,7 @@ impl SqliteStore {
         if tags.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let tag_clause = "AND EXISTS (SELECT 1 FROM json_each(memories.tags) WHERE value = ?) "
             .repeat(tags.len());
@@ -506,6 +590,8 @@ impl SqliteStore {
     }
 
     /// Exact-content probe within one `(agent_id, visibility)` space — thalamus gate 2 (`M-10`).
+    /// Only matches currently active (`valid_to IS NULL`) memories so a superseded fact never
+    /// shadows re-assertion of a fact.
     pub async fn find_exact_content(
         &self,
         content: &str,
@@ -513,12 +599,12 @@ impl SqliteStore {
         visibility: Visibility,
     ) -> Result<Option<MemoryId>> {
         let vis_str = enum_to_str(&visibility)?;
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let id: Option<String> = conn
             .query_row(
                 "SELECT id FROM memories \
                  WHERE content = ?1 AND agent_id IS ?2 AND visibility = ?3 \
-                   AND deleted_at IS NULL LIMIT 1",
+                   AND deleted_at IS NULL AND valid_to IS NULL LIMIT 1",
                 params![content, agent_id, vis_str],
                 |r| r.get(0),
             )
@@ -542,13 +628,6 @@ impl SqliteStore {
             return Ok(false);
         }
         let tx = conn.transaction()?;
-        if self.vec_available {
-            tx.execute(
-                "DELETE FROM memory_vectors WHERE rowid IN \
-                 (SELECT rowid FROM memories WHERE id = ?)",
-                params![id.0],
-            )?;
-        }
         tx.execute(
             "DELETE FROM links WHERE source_id = ?1 OR target_id = ?1",
             params![id.0],
@@ -563,6 +642,10 @@ impl SqliteStore {
         )?;
         let changed = tx.execute("DELETE FROM memories WHERE id = ?", params![id.0])?;
         tx.commit()?;
+        drop(conn);
+        if changed > 0 {
+            self.vec_index.remove(id);
+        }
         Ok(changed > 0)
     }
 
@@ -595,15 +678,6 @@ impl SqliteStore {
             .map(|s| s as &dyn rusqlite::ToSql)
             .collect();
         let tx = conn.transaction()?;
-        if self.vec_available {
-            tx.execute(
-                &format!(
-                    "DELETE FROM memory_vectors WHERE rowid IN \
-                     (SELECT rowid FROM memories WHERE id IN ({doomed}))"
-                ),
-                dp.as_slice(),
-            )?;
-        }
         tx.execute(
             &format!("DELETE FROM links WHERE source_id IN ({doomed})"),
             dp.as_slice(),
@@ -629,7 +703,7 @@ impl SqliteStore {
     }
 
     /// Restore a soft-deleted memory owned by `scope` (`C-06`) and re-index its
-    /// stored embedding into `memory_vectors` (`H-04`).
+    /// stored embedding into `PureVecIndex` (`H-04`).
     pub async fn restore_memory(&self, id: &MemoryId, scope: &VisibilityScope) -> Result<bool> {
         let (scope_sql, scope_params) = scope.write_sql_filter();
         let mut conn = self.conn.lock().await;
@@ -645,21 +719,27 @@ impl SqliteStore {
             }
             tx.execute(&sql, dp.as_slice())?
         };
-        if changed > 0 && self.vec_available {
-            tx.execute(
-                "DELETE FROM memory_vectors WHERE rowid IN \
-                 (SELECT rowid FROM memories WHERE id = ?1)",
-                params![id.0],
-            )?;
-            tx.execute(
-                "INSERT INTO memory_vectors(rowid, embedding) \
-                 SELECT rowid, embedding FROM memories \
+        let restored_blob: Option<Vec<u8>> = if changed > 0 {
+            let expected_bytes = (crate::config::EMBEDDING_DIM * std::mem::size_of::<f32>()) as i64;
+            tx.query_row(
+                "SELECT embedding FROM memories \
                  WHERE id = ?1 AND deleted_at IS NULL \
-                   AND embedding IS NOT NULL AND length(embedding) = 1536",
-                params![id.0],
-            )?;
-        }
+                   AND embedding IS NOT NULL AND length(embedding) = ?2",
+                params![id.0, expected_bytes],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
         tx.commit()?;
+        drop(conn);
+        if let Some(blob) = restored_blob {
+            let vec = crate::storage::vector::blob_to_vec(&blob);
+            if let Err(e) = self.vec_index.upsert(id.clone(), &vec) {
+                tracing::debug!("skipping invalid embedding on restore of {}: {e}", id.0);
+            }
+        }
         Ok(changed > 0)
     }
 
@@ -673,7 +753,7 @@ impl SqliteStore {
             return Ok(vec![]);
         }
         let (scope_sql, scope_params) = scope.sql_filter();
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut results = Vec::new();
 
         for chunk in ids.chunks(IN_CHUNK) {
@@ -708,7 +788,7 @@ impl SqliteStore {
             return Ok(HashMap::new());
         }
         let expected_bytes = (expected_dim * std::mem::size_of::<f32>()) as i64;
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut out = HashMap::new();
 
         for chunk in ids.chunks(IN_CHUNK) {
@@ -737,7 +817,7 @@ impl SqliteStore {
 
     /// All non-deleted memory IDs.
     pub async fn list_all_memory_ids(&self) -> Result<Vec<MemoryId>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare("SELECT id FROM memories WHERE deleted_at IS NULL")?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut ids = Vec::new();
@@ -755,7 +835,7 @@ impl SqliteStore {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut map = HashMap::new();
         for chunk in ids.chunks(IN_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
@@ -791,7 +871,7 @@ impl SqliteStore {
         scope: &VisibilityScope,
         limit: usize,
     ) -> Result<Vec<MemoryNode>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT {SELECT_COLS} FROM memories WHERE {scope_sql} AND deleted_at IS NOT NULL \
@@ -813,7 +893,7 @@ impl SqliteStore {
     }
 
     /// Bulk soft-delete, write-ownership-enforced (`C-06`), chunked at 500 IDs (`L-03`),
-    /// and evicting soft-deleted rowids from `memory_vectors` (`H-04`).
+    /// and evicting soft-deleted IDs from `PureVecIndex` (`H-04`).
     pub async fn bulk_delete(
         &self,
         ids: &[MemoryId],
@@ -827,14 +907,13 @@ impl SqliteStore {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction()?;
         let mut deleted = Vec::new();
-        let mut deleted_rowids = Vec::new();
 
         for chunk in ids.chunks(IN_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = format!(
                 "UPDATE memories SET deleted_at = ? \
                  WHERE id IN ({placeholders}) AND deleted_at IS NULL AND {scope_sql} \
-                 RETURNING rowid, id"
+                 RETURNING id"
             );
             let id_strs: Vec<&str> = chunk.iter().map(|id| id.0.as_str()).collect();
             let mut dp: Vec<&dyn rusqlite::ToSql> = vec![&now as &dyn rusqlite::ToSql];
@@ -845,27 +924,17 @@ impl SqliteStore {
                 dp.push(s);
             }
             let mut stmt = tx.prepare(&sql)?;
-            let rows = stmt.query_map(dp.as_slice(), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let rows = stmt.query_map(dp.as_slice(), |r| r.get::<_, String>(0))?;
             for r in rows {
-                let (rowid, id) = r?;
-                deleted_rowids.push(rowid);
-                deleted.push(MemoryId(id));
-            }
-        }
-
-        if self.vec_available && !deleted_rowids.is_empty() {
-            for rchunk in deleted_rowids.chunks(IN_CHUNK) {
-                let placeholders = vec!["?"; rchunk.len()].join(", ");
-                let sql = format!("DELETE FROM memory_vectors WHERE rowid IN ({placeholders})");
-                let dp: Vec<&dyn rusqlite::ToSql> =
-                    rchunk.iter().map(|r| r as &dyn rusqlite::ToSql).collect();
-                tx.execute(&sql, dp.as_slice())?;
+                deleted.push(MemoryId(r?));
             }
         }
 
         tx.commit()?;
+        drop(conn);
+        if !deleted.is_empty() {
+            self.vec_index.remove_batch(&deleted);
+        }
         Ok(deleted)
     }
 
@@ -944,7 +1013,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let (scope_sql, scope_params) = scope.write_sql_filter();
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let sql = format!(
             "SELECT {SELECT_COLS} FROM memories \
              WHERE {scope_sql} \
@@ -986,7 +1055,7 @@ impl SqliteStore {
             return Ok(Vec::new());
         }
         let (scope_sql, scope_params) = scope.sql_filter();
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let sql = format!(
             "SELECT {SELECT_COLS} FROM memories \
              WHERE {scope_sql} AND deleted_at IS NULL AND layer != 'sensory' \
@@ -1033,7 +1102,7 @@ impl SqliteStore {
              ORDER BY salience DESC, created_at DESC LIMIT ?"
         );
 
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut dp: Vec<&dyn rusqlite::ToSql> = vec![&expected_bytes];
         for p in &scope_params {
             dp.push(p);

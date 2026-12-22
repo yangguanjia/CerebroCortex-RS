@@ -1,0 +1,13 @@
+[package]
+name        = "cerebro-ui-bindings"
+description = "Machine-generated Slint bindings thin shell for cerebro-ui (0 handwritten logic; isolated per D8 and FC-1 boundary audit)"
+version.workspace = true
+edition.workspace = true
+license     = "MIT"
+publish     = false
+
+[dependencies]
+slint       = "1"
+
+[build-dependencies]
+slint-build = "1"

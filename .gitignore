@@ -12,3 +12,7 @@ scripts/topo/.venv/
 scripts/topo/out/
 __pycache__/
 *.pyc
+pgo-data/
+*.bak
+*.onnx
+/models/

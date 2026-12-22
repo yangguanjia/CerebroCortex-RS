@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Tool schema registry — the advertised tool set (count asserted by the
 /// `tools.len()` test in dispatch.rs so this header can't silently go stale).
@@ -46,7 +46,8 @@ fn tool_schema(name: &str) -> Value {
                     "query":    { "type": "string", "description": "Search query text" },
                     "top_k":   { "type": "integer", "description": "Max results to return (default: 10)" },
                     "agent_id": { "type": "string", "description": "Filter to this agent's memories" },
-                    "visibility": { "type": "string", "enum": ["shared"], "description": "Restrict to shared-visibility memories ONLY (the federation scope; narrower than any agent scope)" }
+                    "visibility": { "type": "string", "enum": ["shared"], "description": "Restrict to shared-visibility memories ONLY (the federation scope; narrower than any agent scope)" },
+                    "include_superseded": { "type": "boolean", "description": "Include bi-temporally superseded historical memories (default: false)" }
                 },
                 "required": ["query"]
             }
@@ -112,11 +113,11 @@ fn tool_schema(name: &str) -> Value {
                     "visibility": {
                         "type": "string",
                         "enum": ["private", "shared", "thread"],
-                        "description": "Change visibility. share_memory stays the deliberate publish act; privatizing an owner-less memory requires set_agent_id equal to the caller (else it would be visible to no one)."
+                        "description": "Change visibility. share_memory stays the deliberate publish act; privatizing an owner-less memory requires set_agent_id (else it would be visible to no one)."
                     },
                     "set_agent_id": {
                         "type": "string",
-                        "description": "Claim an owner-less memory to the caller. Must equal agent_id (system-stamped). Cannot reassign an owned memory or another identity — use share_memory to transfer."
+                        "description": "Re-attribute ownership (e.g. heal an agent_id-null record). Caller-stamped for model calls — a model can only claim to itself."
                     }
                 },
                 "required": ["memory_id"]
@@ -318,13 +319,12 @@ fn tool_schema(name: &str) -> Value {
 
         "export_memories" => json!({
             "name": "export_memories",
-            "description": "Export memories as JSON. Optionally filter by type or creation cutoff.",
+            "description": "Export memories as JSON. Optionally filter by type.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "memory_type": { "type": "string", "enum": ["episodic","semantic","procedural","affective","prospective","schematic"] },
                     "limit":       { "type": "integer", "description": "Max results (default: 1000)" },
-                    "since":       { "type": "string", "description": "Optional RFC3339 timestamp; return only memories created strictly after this instant (newest first)" },
                     "agent_id":    { "type": "string" }
                 },
                 "required": []
@@ -374,14 +374,11 @@ fn tool_schema(name: &str) -> Value {
                 "properties": {
                     "content":      { "type": "string" },
                     "to_agent_id":   { "type": "string" },
-                    "from_agent_id": {
-                        "type": "string",
-                        "description": "Ignored. Sender is the stamped caller (agent_id)."
-                    },
+                    "from_agent_id": { "type": "string" },
                     "thread_id":     { "type": "string" },
                     "agent_id":      { "type": "string" }
                 },
-                "required": ["content","to_agent_id","agent_id"]
+                "required": ["content","to_agent_id"]
             }
         }),
 
@@ -964,6 +961,75 @@ fn tool_schema(name: &str) -> Value {
             }
         }),
 
+        "sovereign_supersede" => json!({
+            "name": "sovereign_supersede",
+            "description": "Bi-temporal A > C sovereign overwrite: atomically marks an existing memory superseded (`valid_to = now`, `superseded_by = new_id`), inserts the authoritative replacement without dedup short-circuit, creates a `contradicts` link, records `sovereign_supersede` in audit_log, and removes the old memory from active recall.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "old_id":   { "type": "string", "description": "UUID of the existing memory to supersede" },
+                    "content":  { "type": "string", "description": "Authoritative replacement content (10 chars to 64 KiB)" },
+                    "reason":   { "type": "string", "description": "Optional reason for the sovereign correction" },
+                    "agent_id": { "type": "string", "description": "Agent scope for write ownership" }
+                },
+                "required": ["old_id", "content"]
+            }
+        }),
+
+        "hope_status" => json!({
+            "name": "hope_status",
+            "description": "Inspect live HOPE nested-learning status: multi-scale LevelClock (`fast`/`mid`/`slow`), wait-free 128x128 FastMatrix energy norm and step count, and recent `latent_state` novelty/quadrant observations.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "required": []
+            }
+        }),
+
+        "fork_counterfactual" => json!({
+            "name": "fork_counterfactual",
+            "description": "Run a 3-step short-hop counterfactual rollout in 128d latent space from a parent memory under two mutually exclusive condition labels (`condition_a`, `condition_b`), storing both resulting ForkBranch hypotheses with 7-day TTL isolated from active long-term memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "parent_memory_id": { "type": "string", "description": "UUID of the parent memory or skill node to fork from" },
+                    "condition_a":      { "type": "string", "description": "Condition label for counterfactual branch A" },
+                    "condition_b":      { "type": "string", "description": "Condition label for counterfactual branch B" },
+                    "agent_id":         { "type": "string", "description": "Optional agent scope for audit attribution" }
+                },
+                "required": ["parent_memory_id", "condition_a", "condition_b"]
+            }
+        }),
+
+        "hitl_adjudicate" => json!({
+            "name": "hitl_adjudicate",
+            "description": "Human-in-the-loop adjudication of a pending counterfactual ForkBranch: `approve` promotes it into formal memory and records a positive action outcome, `reject` marks it `rejected_by_hitl` permanently, and `edit` promotes with human-edited content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch_id":      { "type": "string", "description": "ID of the ForkBranch to adjudicate" },
+                    "decision":       { "type": "string", "description": "Adjudication decision: approve | reject | edit" },
+                    "edited_content": { "type": "string", "description": "Replacement content (required when decision is 'edit')" },
+                    "agent_id":       { "type": "string", "description": "Agent scope for promoted memory ownership and audit" }
+                },
+                "required": ["branch_id", "decision"]
+            }
+        }),
+
+        "inward_associate" => json!({
+            "name": "inward_associate",
+            "description": "128d PAM Inward non-similar associative search: retrieves structurally isomorphic cross-domain analogies aligned with the latent prediction-error direction while excluding top surface-similar memories.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memory_id": { "type": "string", "description": "UUID of the seed memory to associate inward from" },
+                    "top_k":     { "type": "integer", "description": "Max cross-domain analogy hits to return (default 5, max 50)" },
+                    "agent_id":  { "type": "string", "description": "Agent visibility scope" }
+                },
+                "required": ["memory_id"]
+            }
+        }),
+
         // Unknown names (nothing is deferred anymore — ingest_file was the
         // last stub). The fallthrough stays as a safety net; dispatch answers
         // anything unadvertised with an honest error (C-RS-007).
@@ -1045,4 +1111,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "purge_all_deleted",
     "get_memory_versions",
     "restore_version",
+    "sovereign_supersede",
+    "hope_status",
+    "fork_counterfactual",
+    "hitl_adjudicate",
+    "inward_associate",
 ];

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! File ingestion for the `ingest_file` Tier-7 tool.
 //!
 //! Port of the Python `cerebro.ingestion` package (adapters + pipeline),
@@ -22,7 +24,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use serde::Serialize;
 
 use crate::{
@@ -30,9 +32,10 @@ use crate::{
     types::{MemoryType, VisibilityScope},
 };
 
-/// Python TextAdapter.MAX_CHUNK_WORDS — a paragraph larger than this is split
-/// at sentence boundaries into ≤500-word pieces.
-const MAX_CHUNK_WORDS: usize = 500;
+/// Default multilingual token cap per chunk (safe for 512-token E5 and optimal for 32K Granite).
+pub const DEFAULT_CHUNK_TOKENS: usize = 420;
+/// Semantic-friendly chunk cap for long-context 32K models (e.g., Granite-97M-R2).
+pub const GRANITE_CHUNK_TOKENS: usize = 1024;
 /// Python TextAdapter.MIN_CHUNK_LENGTH — shorter chunks are skipped (also the
 /// thalamus MIN_CONTENT_LENGTH, so pre-skipping avoids per-chunk gate errors).
 const MIN_CHUNK_LENGTH: usize = 10;
@@ -148,7 +151,9 @@ pub async fn ingest_file(
         }
         return Err(anyhow!(
             "no handler for file type '{}' (supported: text/code, md, json, csv, html, pdf, png/jpg/gif/webp)",
-            path.extension().and_then(|e| e.to_str()).unwrap_or("<none>"),
+            path.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("<none>"),
         ));
     };
 
@@ -271,48 +276,151 @@ async fn store_chunks(
     }
 }
 
-// ── chunking (Python TextAdapter._chunk_text) ───────────────────────────────
+// ── multilingual & markdown-aware chunking ──────────────────────────────────
 
-/// Split text into memory-sized chunks: blank-line paragraphs, with any
-/// paragraph over `MAX_CHUNK_WORDS` re-split at sentence boundaries.
+/// Conservative multilingual token estimator: `ascii_words + ceil(cjk_chars * 1.3)`.
+pub fn estimate_tokens(text: &str) -> usize {
+    let mut ascii_words = 0usize;
+    let mut in_ascii_word = false;
+    let mut cjk_chars = 0usize;
+    for ch in text.chars() {
+        if is_cjk_char(ch) {
+            in_ascii_word = false;
+            cjk_chars += 1;
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            if !in_ascii_word {
+                ascii_words += 1;
+                in_ascii_word = true;
+            }
+        } else {
+            in_ascii_word = false;
+        }
+    }
+    let cjk_tokens = ((cjk_chars as f64) * 1.3).ceil() as usize;
+    ascii_words.saturating_add(cjk_tokens)
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+    )
+}
+
+/// Split text into memory-sized chunks using the default multilingual token budget.
 pub fn chunk_text(text: &str) -> Vec<String> {
+    chunk_text_multilingual(text, DEFAULT_CHUNK_TOKENS)
+}
+
+/// Split text into Markdown-heading and paragraph-aware chunks bounded by `max_tokens`.
+///
+/// Oversized blocks are split on multilingual sentence boundaries (`。！？.!?\n`),
+/// and any single sentence still exceeding `max_tokens` is split cleanly on UTF-8 char boundaries.
+pub fn chunk_text_multilingual(text: &str, max_tokens: usize) -> Vec<String> {
+    let budget = max_tokens.max(1);
     let mut chunks = Vec::new();
-    for para in split_paragraphs(text) {
-        let words = para.split_whitespace().count();
-        if words <= MAX_CHUNK_WORDS {
-            chunks.push(para);
+    for block in split_markdown_blocks(text) {
+        if estimate_tokens(&block) <= budget {
+            chunks.push(block);
             continue;
         }
-        // Pack sentences up to the word cap (Python's sentence re-split).
-        let mut current: Vec<&str> = Vec::new();
-        let mut current_words = 0usize;
-        for sentence in split_sentences(&para) {
-            let s_words = sentence.split_whitespace().count();
-            if current_words + s_words > MAX_CHUNK_WORDS && !current.is_empty() {
-                chunks.push(current.join(" "));
-                current.clear();
-                current_words = 0;
+        let mut current: Vec<String> = Vec::new();
+        let mut current_tokens = 0usize;
+        for sentence in split_sentences_multilingual(&block) {
+            let s_tokens = estimate_tokens(sentence);
+            if s_tokens > budget {
+                if !current.is_empty() {
+                    chunks.push(join_sentences(&current));
+                    current.clear();
+                    current_tokens = 0;
+                }
+                chunks.extend(split_oversized_segment(sentence, budget));
+                continue;
             }
-            current.push(sentence);
-            current_words += s_words;
+            if current_tokens + s_tokens > budget && !current.is_empty() {
+                chunks.push(join_sentences(&current));
+                current.clear();
+                current_tokens = 0;
+            }
+            current.push(sentence.to_string());
+            current_tokens += s_tokens;
         }
         if !current.is_empty() {
-            chunks.push(current.join(" "));
+            chunks.push(join_sentences(&current));
         }
     }
     chunks
 }
 
-/// Split on blank lines (Python `re.split(r"\n\s*\n", text)`).
-fn split_paragraphs(text: &str) -> Vec<String> {
-    let mut paras = Vec::new();
+fn join_sentences(parts: &[String]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        if !out.is_empty() {
+            let prev_cjk = out.chars().next_back().is_some_and(is_cjk_char);
+            let next_cjk = part.chars().next().is_some_and(is_cjk_char);
+            if !(prev_cjk && next_cjk) {
+                out.push(' ');
+            }
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+fn is_markdown_heading(line: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with("# ") || t.starts_with("## ") || t.starts_with("### ") || t.starts_with("#### ")
+}
+
+/// Split on blank lines and Markdown headings (`# `..`#### `), ignoring headings inside code fences.
+fn split_markdown_blocks(text: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
     let mut current = String::new();
+    let mut in_fence: Option<&str> = None;
+
     for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(marker) = in_fence {
+            if trimmed.starts_with(marker) {
+                in_fence = None;
+            }
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some("```");
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some("~~~");
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
+            continue;
+        }
         if line.trim().is_empty() {
             if !current.trim().is_empty() {
-                paras.push(current.trim().to_string());
+                blocks.push(current.trim().to_string());
             }
             current.clear();
+        } else if is_markdown_heading(line) && !current.trim().is_empty() {
+            blocks.push(current.trim().to_string());
+            current.clear();
+            current.push_str(line);
         } else {
             if !current.is_empty() {
                 current.push('\n');
@@ -321,41 +429,66 @@ fn split_paragraphs(text: &str) -> Vec<String> {
         }
     }
     if !current.trim().is_empty() {
-        paras.push(current.trim().to_string());
+        blocks.push(current.trim().to_string());
     }
-    paras
+    blocks
 }
 
-/// Split after `.`/`!`/`?` followed by whitespace (Python
-/// `re.split(r"(?<=[.!?])\s+", para)`). Returns borrowed slices.
-fn split_sentences(para: &str) -> Vec<&str> {
-    let bytes = para.as_bytes();
+/// Split on multilingual sentence boundaries (`。`, `！`, `？`, `.`, `!`, `?`, `\n`).
+fn split_sentences_multilingual(para: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'.' | b'!' | b'?')
-            && bytes.get(i + 1).is_some_and(|b| b.is_ascii_whitespace())
-        {
-            let end = i + 1;
+    let mut iter = para.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
+        let is_cjk_end = matches!(ch, '。' | '！' | '？');
+        let is_newline = ch == '\n';
+        let is_ascii_end = matches!(ch, '.' | '!' | '?')
+            && iter
+                .peek()
+                .is_none_or(|&(_, next_ch)| next_ch.is_whitespace());
+
+        if is_cjk_end || is_newline || is_ascii_end {
+            let end = if is_newline { idx } else { idx + ch.len_utf8() };
             let sentence = para[start..end].trim();
             if !sentence.is_empty() {
                 out.push(sentence);
             }
-            // Skip the whitespace run to the next sentence start.
-            let mut j = end;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+            let mut next_start = idx + ch.len_utf8();
+            while let Some(&(ws_idx, ws_ch)) = iter.peek() {
+                if ws_ch.is_whitespace() {
+                    next_start = ws_idx + ws_ch.len_utf8();
+                    iter.next();
+                } else {
+                    break;
+                }
             }
-            start = j;
-            i = j;
-        } else {
-            i += 1;
+            start = next_start;
         }
     }
     let tail = para[start..].trim();
     if !tail.is_empty() {
         out.push(tail);
+    }
+    out
+}
+
+/// Fallback splitter for a single sentence without punctuation that still exceeds `budget`.
+fn split_oversized_segment(segment: &str, budget: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in segment.chars() {
+        cur.push(ch);
+        if estimate_tokens(&cur) >= budget {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(trimmed.to_string());
     }
     out
 }
@@ -876,15 +1009,14 @@ async fn ingest_image(
     {
         Ok(node) => {
             report.memories_imported += 1;
-            if let Ok(bytes) = image.decoded() {
-                if let Err(e) = cortex
+            if let Ok(bytes) = image.decoded()
+                && let Err(e) = cortex
                     .index_image(&node.id, bytes, Some(path.to_string_lossy().to_string()))
                     .await
-                {
-                    report
-                        .errors
-                        .push(format!("visual index failed (caption kept): {e}"));
-                }
+            {
+                report
+                    .errors
+                    .push(format!("visual index failed (caption kept): {e}"));
             }
             report.memory_ids.push(node.id.0);
         }
@@ -923,24 +1055,52 @@ mod tests {
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0], "first paragraph here");
 
-        // One >500-word paragraph of sentences → multiple ≤500-word chunks.
+        // One >420-token paragraph of sentences → multiple ≤DEFAULT_CHUNK_TOKENS chunks.
         let sentence = "This sentence has exactly seven words in. ";
         let big = sentence.repeat(100); // 700 words, one paragraph
         let chunks = chunk_text(&big);
         assert!(chunks.len() >= 2, "must split, got {}", chunks.len());
         for c in &chunks {
             assert!(
-                c.split_whitespace().count() <= MAX_CHUNK_WORDS,
-                "chunk exceeds cap: {} words",
-                c.split_whitespace().count()
+                estimate_tokens(c) <= DEFAULT_CHUNK_TOKENS,
+                "chunk exceeds cap: {} tokens",
+                estimate_tokens(c)
             );
         }
     }
 
     #[test]
-    fn sentences_split_on_terminators() {
-        let s = split_sentences("One. Two! Three? Four");
+    fn sentences_split_on_multilingual_terminators() {
+        let s = split_sentences_multilingual("One. Two! Three? Four");
         assert_eq!(s, vec!["One.", "Two!", "Three?", "Four"]);
+        let zh = split_sentences_multilingual("第一句。第二句！第三句？第四句");
+        assert_eq!(zh, vec!["第一句。", "第二句！", "第三句？", "第四句"]);
+    }
+
+    #[test]
+    fn chunk_text_multilingual_handles_cjk_and_markdown_headings() {
+        let zh_sentence = "海马体在睡眠期间会将情景记忆重放并巩固到新皮层长期网络中。";
+        let zh_doc = zh_sentence.repeat(30); // ~870 CJK chars -> >1100 est tokens
+        let chunks = chunk_text_multilingual(&zh_doc, 120);
+        assert!(
+            chunks.len() >= 8,
+            "expected many CJK chunks, got {}",
+            chunks.len()
+        );
+        for c in &chunks {
+            assert!(
+                estimate_tokens(c) <= 120,
+                "CJK chunk exceeded budget: {}",
+                estimate_tokens(c)
+            );
+        }
+
+        let md = "# 顶层标题\n第一段说明。\n## 第二节\n```rust\n// ## not a heading\nlet x = 1;\n```\n### 第三节\n末尾内容。";
+        let md_chunks = chunk_text_multilingual(md, 420);
+        assert_eq!(md_chunks.len(), 3);
+        assert!(md_chunks[0].starts_with("# 顶层标题"));
+        assert!(md_chunks[1].contains("// ## not a heading"));
+        assert!(md_chunks[2].starts_with("### 第三节"));
     }
 
     #[test]
@@ -993,17 +1153,20 @@ mod tests {
         assert!(!text.contains("var s"));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
-    fn bounded_reader_rejects_proc_symlinks() {
-        let dir = tempfile::TempDir::new().unwrap();
+    fn bounded_reader_rejects_proc_symlinks() -> Result<()> {
+        let dir = tempfile::TempDir::new()?;
         let link = dir.path().join("sneaky.txt");
-        std::os::unix::fs::symlink("/proc/self/cmdline", &link).unwrap();
-        let err = crate::vision::read_bounded_regular_file(&link, 1024).unwrap_err();
+        std::os::unix::fs::symlink("/proc/self/cmdline", &link)?;
+        let Err(err) = crate::vision::read_bounded_regular_file(&link, 1024) else {
+            return Err(anyhow!("expected symlink to /proc to be rejected"));
+        };
         assert!(
             err.to_string().contains("virtual or device path"),
             "got: {err}"
         );
+        Ok(())
     }
 
     #[test]
@@ -1038,9 +1201,9 @@ mod tests {
     // Build a one-page PDF with lopdf, then extract it back — proves the
     // extraction path without any binary fixture in the repo.
     #[test]
-    fn pdf_roundtrip_extracts_text() {
+    fn pdf_roundtrip_extracts_text() -> Result<()> {
         use lopdf::content::{Content, Operation};
-        use lopdf::{dictionary, Document, Object, Stream};
+        use lopdf::{Document, Object, Stream, dictionary};
 
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
@@ -1062,7 +1225,8 @@ mod tests {
                 Operation::new("ET", vec![]),
             ],
         };
-        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode().unwrap()));
+        let encoded = content.encode()?;
+        let content_id = doc.add_object(Stream::new(dictionary! {}, encoded));
         let page_id = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
         });
@@ -1081,14 +1245,15 @@ mod tests {
         });
         doc.trailer.set("Root", catalog_id);
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new()?;
         let path = dir.path().join("test.pdf");
-        doc.save(&path).unwrap();
+        doc.save(&path)?;
 
-        let text = extract_pdf_text(&path).unwrap();
+        let text = extract_pdf_text(&path)?;
         assert!(
             text.contains("cerebro ingestion test page"),
             "extracted text must round-trip, got: {text:?}"
         );
+        Ok(())
     }
 }

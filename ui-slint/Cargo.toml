@@ -14,6 +14,7 @@ path = "src/main.rs"
 # Default features = winit + femtovg (desktop). Add "backend-linuxkms-noseat"
 # when a Pi kiosk build is wanted (house note: Prefrontal-RS ui-slint).
 slint       = "1"
+cerebro-ui-bindings = { path = "bindings" }
 tokio       = { workspace = true }
 reqwest     = { workspace = true }
 serde       = { workspace = true }
@@ -22,6 +23,3 @@ anyhow      = { workspace = true }
 chrono      = { workspace = true }
 # PNG encode for the LUCIDA_SNAPSHOT self-verification hook.
 image       = { version = "0.25", default-features = false, features = ["png"] }
-
-[build-dependencies]
-slint-build = "1"

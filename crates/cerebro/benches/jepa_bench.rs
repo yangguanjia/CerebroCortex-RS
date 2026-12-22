@@ -1,11 +1,13 @@
+#![forbid(unsafe_code)]
+
 use cerebro::{
     config::EMBEDDING_DIM,
     jepa::{
-        train_epochs, CerebellumPredictor, MicroJepaPredictor, TrainSample, TransitionCondition,
+        CerebellumPredictor, MicroJepaPredictor, TrainSample, TransitionCondition, train_epochs,
     },
 };
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use rand::{rngs::StdRng, Rng, SeedableRng};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use rand::{Rng, SeedableRng, rngs::StdRng};
 
 fn bench_jepa_predict_384(c: &mut Criterion) {
     let model = MicroJepaPredictor::new_default(42);

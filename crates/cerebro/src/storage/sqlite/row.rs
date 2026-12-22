@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{
     models::{AssociativeLink, MemoryNode, StrengthState},
@@ -46,6 +48,9 @@ pub(super) struct RawMemoryRow {
     fsrs_difficulty: f32,
     fsrs_last_review_str: Option<String>,
     metadata_json: String,
+    valid_from_str: Option<String>,
+    valid_to_str: Option<String>,
+    superseded_by: Option<String>,
 }
 
 pub(super) fn row_to_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMemoryRow> {
@@ -69,6 +74,9 @@ pub(super) fn row_to_raw(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawMemoryR
         fsrs_difficulty: row.get::<_, f64>(16)? as f32,
         fsrs_last_review_str: row.get(17)?,
         metadata_json: row.get(18)?,
+        valid_from_str: row.get(19)?,
+        valid_to_str: row.get(20)?,
+        superseded_by: row.get(21)?,
     })
 }
 
@@ -104,6 +112,16 @@ impl RawMemoryRow {
                     .transpose()?,
             },
             metadata: serde_json::from_str(&self.metadata_json)?,
+            valid_from: match self.valid_from_str.as_deref() {
+                Some(s) => DateTime::parse_from_rfc3339(s)?.with_timezone(&Utc),
+                None => DateTime::parse_from_rfc3339(&self.created_at_str)?.with_timezone(&Utc),
+            },
+            valid_to: self
+                .valid_to_str
+                .as_deref()
+                .map(|s| DateTime::parse_from_rfc3339(s).map(|dt| dt.with_timezone(&Utc)))
+                .transpose()?,
+            superseded_by: self.superseded_by.map(MemoryId),
         })
     }
 }
@@ -153,7 +171,7 @@ impl RawLinkRow {
 }
 
 /// Canonical column order used across all `memories` `SELECT` queries.
-pub(super) const SELECT_COLS: &str =
-    "id, content, memory_type, layer, salience, tags, agent_id, visibility, \
+pub(super) const SELECT_COLS: &str = "id, content, memory_type, layer, salience, tags, agent_id, visibility, \
      thread_id, emotional_valence, emotional_intensity, created_at, updated_at, \
-     access_count, access_times, fsrs_stability, fsrs_difficulty, fsrs_last_review, metadata";
+     access_count, access_times, fsrs_stability, fsrs_difficulty, fsrs_last_review, metadata, \
+     valid_from, valid_to, superseded_by";

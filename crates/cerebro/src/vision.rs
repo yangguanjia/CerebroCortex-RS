@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! Tiered VLM client for the `describe_image` Tier-7 tool.
 //!
 //! One tool, two transports, three deployment tiers (André's steer so a node
@@ -20,7 +22,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use base64::Engine;
 use serde_json::json;
 
@@ -351,6 +353,7 @@ async fn describe_gemini(
         .ok_or_else(|| anyhow!("gemini vision: GEMINI_API_KEY not set"))?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
         .build()?;
     let url = format!(
         "{}/models/{}:streamGenerateContent?alt=sse",
@@ -436,7 +439,7 @@ async fn describe_openai(
     let url = format!("{base_url}/chat/completions");
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(180))
+        .timeout(Duration::from_secs(30))
         .build()?;
     let data_uri = format!("data:{};base64,{}", image.media_type, image.b64);
     let body = json!({
@@ -486,7 +489,7 @@ async fn describe_ollama(
     // no Ollama is running; generous overall timeout for slow Pi inference.
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(30))
         .build()?;
     let url = format!("{}/api/generate", cfg.ollama_url);
     let body = json!({
@@ -533,7 +536,7 @@ async fn describe_anthropic(
         .as_deref()
         .ok_or_else(|| anyhow!("anthropic vision: ANTHROPIC_API_KEY not set"))?;
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(30))
         .build()?;
     let body = json!({
         "model": cfg.anthropic_model,
@@ -601,13 +604,23 @@ static CLIP_TEXT: OnceLock<Option<Arc<fastembed::TextEmbedding>>> = OnceLock::ne
 
 #[cfg(feature = "embeddings")]
 fn clip_image_model() -> Option<Arc<fastembed::ImageEmbedding>> {
-    CLIP_IMAGE.get_or_init(|| {
-        use fastembed::{ImageEmbedding, ImageEmbeddingModel, ImageInitOptions};
-        match ImageEmbedding::try_new(ImageInitOptions::new(ImageEmbeddingModel::ClipVitB32)) {
-            Ok(m)  => { tracing::info!("CLIP image tower loaded (ClipVitB32, 512-dim)"); Some(Arc::new(m)) }
-            Err(e) => { tracing::warn!("CLIP image tower load failed ({e}) — visual recall degrades to caption/FTS"); None }
-        }
-    }).clone()
+    CLIP_IMAGE
+        .get_or_init(|| {
+            use fastembed::{ImageEmbedding, ImageEmbeddingModel, ImageInitOptions};
+            match ImageEmbedding::try_new(ImageInitOptions::new(ImageEmbeddingModel::ClipVitB32)) {
+                Ok(m) => {
+                    tracing::info!("CLIP image tower loaded (ClipVitB32, 512-dim)");
+                    Some(Arc::new(m))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "CLIP image tower load failed ({e}) — visual recall degrades to caption/FTS"
+                    );
+                    None
+                }
+            }
+        })
+        .clone()
 }
 
 #[cfg(feature = "embeddings")]

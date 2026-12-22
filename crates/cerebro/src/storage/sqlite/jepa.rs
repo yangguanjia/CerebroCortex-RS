@@ -1,9 +1,11 @@
+#![forbid(unsafe_code)]
+
 use std::collections::HashMap;
 
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
-use serde_json::{json, Value};
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
 
 use super::SqliteStore;
 use crate::jepa::JepaModelRecord;
@@ -50,7 +52,7 @@ impl SqliteStore {
 
     /// Load one Micro-JEPA model row (including its `CJEP` `weights_blob`).
     pub async fn load_jepa_model(&self, model_key: &str) -> Result<Option<JepaModelRecord>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let row = conn
             .query_row(
                 "SELECT model_key, embed_model_id, embed_dim, arch_version, step_count, \
@@ -79,7 +81,7 @@ impl SqliteStore {
     /// Lightweight `model_key -> step_count` map (no BLOB reads) for cross-process
     /// `PRAGMA data_version` staleness checks (`PF-07` / `J-S1`).
     pub async fn list_jepa_step_counts(&self) -> Result<HashMap<String, u64>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare("SELECT model_key, step_count FROM jepa_models")?;
         let rows = stmt.query_map([], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u64))
@@ -94,7 +96,7 @@ impl SqliteStore {
 
     /// Metadata-only summaries (no 5 MB `weights_blob` read) for telemetry / `/stats`.
     pub async fn list_jepa_model_summaries(&self) -> Result<Vec<Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT model_key, embed_model_id, embed_dim, arch_version, step_count, \
                     ema_loss, ema_surprise, var_surprise, length(weights_blob), updated_at \
@@ -170,7 +172,7 @@ impl SqliteStore {
              WHERE m.deleted_at IS NULL AND {s_sql_m} \
              ORDER BY po.id DESC LIMIT ?"
         );
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut dp: Vec<&dyn rusqlite::ToSql> =
             s_params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
         dp.push(&win_i64);
@@ -219,7 +221,7 @@ impl SqliteStore {
              ORDER BY po.id DESC LIMIT ?"
         );
 
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut dp: Vec<&dyn rusqlite::ToSql> = vec![&expected_bytes];
         for p in &s_params {
             dp.push(p);
@@ -283,7 +285,7 @@ impl SqliteStore {
              ORDER BY ve.created_at DESC LIMIT ?"
         );
 
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut dp: Vec<&dyn rusqlite::ToSql> = vec![&text_bytes, &clip_bytes];
         for p in &s_params {
             dp.push(p);
@@ -339,7 +341,7 @@ impl SqliteStore {
         let s_sql_tgt = qualify_memories_scope(s_sql_a, "mt");
 
         let now = Utc::now();
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut out: Vec<TrainSample> = Vec::with_capacity(max_pairs.min(256));
 
         // 1. Consecutive episode step pairs from current unconsolidated episodes (`PF-02`).

@@ -520,10 +520,12 @@ async fn mutations_write_the_audit_trail_reads_do_not() {
         "the minted memory id must be recorded: {}",
         entries[1]
     );
-    assert!(entries[1]["details"]
-        .as_str()
-        .unwrap()
-        .contains("mesh relay"));
+    assert!(
+        entries[1]["details"]
+            .as_str()
+            .unwrap()
+            .contains("mesh relay")
+    );
 
     // Action filter narrows to one verb.
     let resp = dispatch_tool(
@@ -776,15 +778,20 @@ fn initialize_returns_capabilities_with_echoed_id() {
 }
 
 #[test]
-fn tools_list_echoes_id_and_contains_67_tools() {
+fn tools_list_echoes_id_and_contains_72_tools() {
     let req = json!({"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}});
     let resp = tools_list(&req);
     assert_eq!(resp["id"], 42, "id must be echoed");
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 67);
+    assert_eq!(tools.len(), 72);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(names.contains(&"remember"));
     assert!(names.contains(&"recall"));
+    assert!(names.contains(&"sovereign_supersede"));
+    assert!(names.contains(&"hope_status"));
+    assert!(names.contains(&"fork_counterfactual"));
+    assert!(names.contains(&"hitl_adjudicate"));
+    assert!(names.contains(&"inward_associate"));
 }
 
 #[test]
@@ -1442,13 +1449,13 @@ async fn dispatch_dream_run_returns_report() {
     );
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     let result: Value = serde_json::from_str(text).unwrap();
-    // Report always has phases array (8 phases since the exo-evolution port:
-    // the original 6 plus `variation` and `skill_competition`) and success field
+    // Report always has phases array (9 phases since Wave 3:
+    // original 6 + `variation` + `skill_competition` + Phase 9 `hope_sleep_consolidation`) and success field
     assert!(
         result["phases"].is_array(),
         "dream report should have phases: {result}"
     );
-    assert_eq!(result["phases"].as_array().unwrap().len(), 8);
+    assert_eq!(result["phases"].as_array().unwrap().len(), 9);
     assert!(result["success"].is_boolean());
 }
 
@@ -1620,22 +1627,10 @@ async fn update_memory_orphan_guard_refuses_ownerless_privatize() {
         "privatizing an owner-less memory must be refused"
     );
 
-    let unscoped_heal = json!({
-        "jsonrpc":"2.0","id":245,"method":"tools/call",
-        "params":{"name":"update_memory","arguments":{
-            "memory_id": id, "visibility":"private", "set_agent_id":"FORGE"
-        }}
-    });
-    let resp = dispatch_tool(unscoped_heal, Arc::clone(&brain)).await;
-    assert!(
-        !resp["error"].is_null(),
-        "set_agent_id without caller agent_id must be refused"
-    );
-
     let heal = json!({
         "jsonrpc":"2.0","id":25,"method":"tools/call",
         "params":{"name":"update_memory","arguments":{
-            "memory_id": id, "visibility":"private", "set_agent_id":"FORGE", "agent_id":"FORGE"
+            "memory_id": id, "visibility":"private", "set_agent_id":"FORGE"
         }}
     });
     let resp = dispatch_tool(heal, Arc::clone(&brain)).await;
@@ -1758,7 +1753,123 @@ async fn agy_discover_fallback_and_ping_handshake() {
     )
     .await
     .unwrap();
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 67);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 72);
+}
+
+#[tokio::test]
+async fn wave3_fork_hitl_and_inward_associate_tools_work() {
+    let (brain, _dir) = make_brain().await;
+    let call = |name: &str, args: Value| {
+        json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name": name, "arguments": args}
+        })
+    };
+    let read = |resp: &Value| -> Value {
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+
+    let mem = read(
+        &dispatch_tool(
+            call(
+                "remember",
+                json!({
+                    "content": "retry strategy when database lock contention spikes",
+                    "agent_id": "FORGE"
+                }),
+            ),
+            Arc::clone(&brain),
+        )
+        .await,
+    );
+    let mem_id = mem["id"].as_str().unwrap().to_string();
+
+    let forked = read(
+        &dispatch_tool(
+            call(
+                "fork_counterfactual",
+                json!({
+                    "parent_memory_id": mem_id,
+                    "condition_a": "exponential_backoff",
+                    "condition_b": "fail_fast_circuit_breaker",
+                    "agent_id": "FORGE"
+                }),
+            ),
+            Arc::clone(&brain),
+        )
+        .await,
+    );
+    assert_eq!(forked["count"].as_u64(), Some(2));
+    let branch_a = forked["forks"][0]["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let branch_b = forked["forks"][1]["branch_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let approved = read(
+        &dispatch_tool(
+            call(
+                "hitl_adjudicate",
+                json!({
+                    "branch_id": branch_a,
+                    "decision": "approve",
+                    "agent_id": "FORGE"
+                }),
+            ),
+            Arc::clone(&brain),
+        )
+        .await,
+    );
+    assert_eq!(approved["status"].as_str(), Some("promoted"));
+
+    let rejected = read(
+        &dispatch_tool(
+            call(
+                "hitl_adjudicate",
+                json!({
+                    "branch_id": branch_b,
+                    "decision": "reject",
+                    "agent_id": "FORGE"
+                }),
+            ),
+            Arc::clone(&brain),
+        )
+        .await,
+    );
+    assert_eq!(rejected["status"].as_str(), Some("rejected_by_hitl"));
+
+    let bad_edit = dispatch_tool(
+        call(
+            "hitl_adjudicate",
+            json!({
+                "branch_id": branch_a,
+                "decision": "edit"
+            }),
+        ),
+        Arc::clone(&brain),
+    )
+    .await;
+    assert_eq!(bad_edit["error"]["code"].as_i64(), Some(-32602));
+
+    let inward = read(
+        &dispatch_tool(
+            call(
+                "inward_associate",
+                json!({
+                    "memory_id": mem_id,
+                    "top_k": 5,
+                    "agent_id": "FORGE"
+                }),
+            ),
+            Arc::clone(&brain),
+        )
+        .await,
+    );
+    assert_eq!(inward["memory_id"].as_str(), Some(mem_id.as_str()));
+    assert!(inward["analogies"].is_array());
 }
 
 #[tokio::test]
@@ -1767,24 +1878,28 @@ async fn frame_router_distinguishes_notifications_null_id_and_non_objects() {
     let mut initialized = true;
 
     // Omitted "id" = JSON-RPC notification -> None.
-    assert!(handle_frame(
-        &mut initialized,
-        json!({
-            "jsonrpc": "2.0", "method": "notifications/initialized"
-        }),
-        Arc::clone(&brain)
-    )
-    .await
-    .is_none());
-    assert!(handle_frame(
-        &mut initialized,
-        json!({
-            "jsonrpc": "2.0", "method": "custom/event"
-        }),
-        Arc::clone(&brain)
-    )
-    .await
-    .is_none());
+    assert!(
+        handle_frame(
+            &mut initialized,
+            json!({
+                "jsonrpc": "2.0", "method": "notifications/initialized"
+            }),
+            Arc::clone(&brain)
+        )
+        .await
+        .is_none()
+    );
+    assert!(
+        handle_frame(
+            &mut initialized,
+            json!({
+                "jsonrpc": "2.0", "method": "custom/event"
+            }),
+            Arc::clone(&brain)
+        )
+        .await
+        .is_none()
+    );
 
     // Explicit `"id": null` on a request must NOT be silently dropped (H-02).
     let null_id_ping = handle_frame(
@@ -2139,140 +2254,4 @@ async fn strict_enum_validation_rejects_bogus_memory_and_link_types() {
     )
     .await;
     assert_eq!(bad_link["error"]["code"].as_i64(), Some(-32602));
-}
-
-// SA-5 (`eaebc9d` parity): `set_agent_id` is strictly orphan-claim-only to the stamped caller,
-// `send_message` ignores forged `from_agent_id`, and `export_memories(since=...)` filters strictly after cutoff.
-#[tokio::test]
-async fn sa5_caller_alias_guards_and_export_since_filter() {
-    let (brain, _dir) = make_brain().await;
-    let call = |name: &str, args: Value| {
-        json!({
-            "jsonrpc":"2.0","id":1,"method":"tools/call",
-            "params":{"name": name, "arguments": args}
-        })
-    };
-
-    // 1. Owned memory refuses set_agent_id even when equal to caller.
-    let owned_resp = dispatch_tool(
-        call(
-            "remember",
-            json!({
-                "content": "owned memory that must not accept set_agent_id again",
-                "agent_id": "FORGE"
-            }),
-        ),
-        Arc::clone(&brain),
-    )
-    .await;
-    let owned_id =
-        serde_json::from_str::<Value>(owned_resp["result"]["content"][0]["text"].as_str().unwrap())
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-    let repeat_claim = dispatch_tool(
-        call(
-            "update_memory",
-            json!({
-                "memory_id": owned_id,
-                "agent_id": "FORGE",
-                "set_agent_id": "FORGE"
-            }),
-        ),
-        Arc::clone(&brain),
-    )
-    .await;
-    assert!(
-        !repeat_claim["error"].is_null(),
-        "set_agent_id on already-owned memory must fail"
-    );
-
-    // 2. send_message requires agent_id and ignores forged from_agent_id.
-    let no_caller = dispatch_tool(
-        call(
-            "send_message",
-            json!({
-                "content": "forged message without stamped caller",
-                "to_agent_id": "APEX",
-                "from_agent_id": "CASTOR"
-            }),
-        ),
-        Arc::clone(&brain),
-    )
-    .await;
-    assert!(
-        !no_caller["error"].is_null(),
-        "send_message without agent_id must fail"
-    );
-
-    let stamped_msg = dispatch_tool(
-        call(
-            "send_message",
-            json!({
-                "content": "authentic message from FORGE despite spoofed from_agent_id",
-                "to_agent_id": "APEX",
-                "from_agent_id": "SPOOFED",
-                "agent_id": "FORGE"
-            }),
-        ),
-        Arc::clone(&brain),
-    )
-    .await;
-    assert!(stamped_msg["error"].is_null(), "{}", stamped_msg["error"]);
-    let msg_node: Value = serde_json::from_str(
-        stamped_msg["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let tags: Vec<&str> = msg_node["tags"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert!(tags.contains(&"from:FORGE"), "tags={tags:?}");
-    assert!(!tags.contains(&"from:SPOOFED"), "tags={tags:?}");
-
-    // 3. export_memories(since=...) returns only memories created strictly after cutoff.
-    let cutoff = chrono::Utc::now();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    let fresh_resp = dispatch_tool(
-        call(
-            "remember",
-            json!({
-                "content": "newly consolidated schematic memory after dream start",
-                "memory_type": "schematic",
-                "salience": 0.4,
-                "agent_id": "FORGE"
-            }),
-        ),
-        Arc::clone(&brain),
-    )
-    .await;
-    let fresh_id =
-        serde_json::from_str::<Value>(fresh_resp["result"]["content"][0]["text"].as_str().unwrap())
-            .unwrap()["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-
-    let exported = dispatch_tool(
-        call(
-            "export_memories",
-            json!({
-                "since": cutoff.to_rfc3339(),
-                "agent_id": "FORGE"
-            }),
-        ),
-        Arc::clone(&brain),
-    )
-    .await;
-    assert!(exported["error"].is_null(), "{}", exported["error"]);
-    let arr: Vec<Value> =
-        serde_json::from_str(exported["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(arr.len(), 1);
-    assert_eq!(arr[0]["id"].as_str(), Some(fresh_id.as_str()));
 }

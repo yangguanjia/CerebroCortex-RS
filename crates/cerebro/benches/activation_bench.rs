@@ -1,6 +1,8 @@
+#![forbid(unsafe_code)]
+
 use cerebro::activation::{actr_activation, retrievability};
 use chrono::{Duration, Utc};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 
 fn bench_actr(c: &mut Criterion) {
     let now = Utc::now();

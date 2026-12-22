@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use chrono::{DateTime, Utc};
 
 use crate::{
-    jepa::{l2_normalize_checked, AssociativeJepaState, TransitionCondition},
+    jepa::{AssociativeJepaState, TransitionCondition, l2_normalize_checked},
     storage::vector::cosine,
     types::AgentId,
 };

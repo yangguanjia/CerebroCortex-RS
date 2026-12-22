@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! `ProceduralEngine` — cerebellum (`PF-01` / `M-01`).
 //!
 //! Owns procedural memory storage, champion-aware retrieval, and outcome grading
@@ -7,7 +9,7 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     activation::{retrievability, update_stability_on_lapse, update_stability_on_recall},
@@ -63,17 +65,18 @@ impl ProceduralEngine {
         if !node.metadata.is_object() {
             node.metadata = json!({});
         }
-        let map = node
-            .metadata
-            .as_object_mut()
-            .expect("metadata is an object");
+        let Some(map) = node.metadata.as_object_mut() else {
+            return;
+        };
         let outcomes = map
             .entry("outcomes")
             .or_insert_with(|| json!({ "successes": 0, "failures": 0 }));
         if !outcomes.is_object() {
             *outcomes = json!({ "successes": 0, "failures": 0 });
         }
-        let outcomes = outcomes.as_object_mut().expect("outcomes is an object");
+        let Some(outcomes) = outcomes.as_object_mut() else {
+            return;
+        };
         let key = if success { "successes" } else { "failures" };
         let cur = outcomes.get(key).and_then(Value::as_u64).unwrap_or(0);
         outcomes.insert(key.to_string(), json!(cur + 1));
@@ -190,7 +193,7 @@ impl ProceduralEngine {
     }
 
     /// `find_relevant_procedures` with an optional pre-computed context vector `context_vec`
-    /// (falls back to `embed_lockfree(query)` and then the agent's working trajectory $\bar{s}_{\text{ctx}}$).
+    /// (falls back to `embed_query_lockfree(query)` and then the agent's working trajectory $\bar{s}_{\text{ctx}}$).
     #[allow(clippy::too_many_arguments)]
     pub async fn find_relevant_procedures_with_context(
         &self,
@@ -300,7 +303,7 @@ impl ProceduralEngine {
                     cortex
                         .trajectory
                         .lock()
-                        .expect("trajectory mutex poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .peek_context_vector(&scope.agent_id, Utc::now(), dim)
                 } else {
                     None
@@ -308,7 +311,7 @@ impl ProceduralEngine {
 
                 if !query.is_empty() {
                     let from_q = cortex
-                        .embed_lockfree(query)
+                        .embed_query_lockfree(query)
                         .await
                         .and_then(|v| l2_normalize_checked(&v));
                     match (from_q, traj_ctx) {
@@ -335,7 +338,7 @@ impl ProceduralEngine {
                         .collect::<Vec<_>>()
                         .join(" ");
                     cortex
-                        .embed_lockfree(&tag_text)
+                        .embed_query_lockfree(&tag_text)
                         .await
                         .and_then(|v| l2_normalize_checked(&v))
                         .or(traj_ctx)
@@ -482,7 +485,7 @@ impl ProceduralEngine {
             _ if scope.agent_id.is_some() => cortex
                 .trajectory
                 .lock()
-                .expect("trajectory mutex poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .peek_context_vector(&scope.agent_id, now, EMBEDDING_DIM),
             _ => None,
         };
@@ -491,63 +494,58 @@ impl ProceduralEngine {
         // - Surprising breakthrough (`rpe >= 0.65`): promote to `LongTerm` + boost FSRS stability.
         // - Surprising failure (`rpe <= -0.65`): FSRS lapse + stamp `metadata.l5_rpe_alert = true`
         //   so incumbent `skill_champion` failures surface immediately.
-        if cortex.l5_config.enabled && cortex.jepa_config.enabled {
-            if let (Some(cereb_st), Some(ref s_ctx)) =
+        if cortex.l5_config.enabled
+            && cortex.jepa_config.enabled
+            && let (Some(cereb_st), Some(s_ctx)) =
                 (cortex.jepa_snapshot().ready_cerebellum(4), &ctx_to_store)
+            && s_ctx.len() == cereb_st.predictor.embed_dim
+        {
+            let proc_embs = storage
+                .sqlite
+                .get_embeddings_by_ids(std::slice::from_ref(&mid), cereb_st.predictor.embed_dim)
+                .await?;
+            if let Some(s_proc) = proc_embs
+                .get(&mid)
+                .and_then(|raw| l2_normalize_checked(raw))
             {
-                if s_ctx.len() == cereb_st.predictor.embed_dim {
-                    let proc_embs = storage
-                        .sqlite
-                        .get_embeddings_by_ids(
-                            std::slice::from_ref(&mid),
-                            cereb_st.predictor.embed_dim,
-                        )
-                        .await?;
-                    if let Some(s_proc) = proc_embs
-                        .get(&mid)
-                        .and_then(|raw| l2_normalize_checked(raw))
-                    {
-                        let p_win = cereb_st.predictor.predict_win_prob(s_ctx, &s_proc);
-                        let actual = if success { 1.0f32 } else { 0.0f32 };
-                        let rpe = actual - p_win;
-                        let rpe_round = (rpe * 1000.0).round() / 1000.0;
+                let p_win = cereb_st.predictor.predict_win_prob(s_ctx, &s_proc);
+                let actual = if success { 1.0f32 } else { 0.0f32 };
+                let rpe = actual - p_win;
+                let rpe_round = (rpe * 1000.0).round() / 1000.0;
 
-                        if !node.metadata.is_object() {
-                            node.metadata = json!({});
-                        }
-                        if let Value::Object(ref mut map) = node.metadata {
-                            map.insert("last_rpe".to_string(), json!(rpe_round));
-                            if rpe >= 0.65 {
-                                map.remove("l5_rpe_alert");
-                            } else if rpe <= -0.65 {
-                                map.insert("l5_rpe_alert".to_string(), json!(true));
-                            }
-                        }
-
-                        if rpe >= 0.65 {
-                            if matches!(node.layer, MemoryLayer::Sensory | MemoryLayer::Working) {
-                                node.layer = MemoryLayer::LongTerm;
-                            }
-                            let anchor = node.strength.last_review.unwrap_or(node.created_at);
-                            let elapsed_days =
-                                ((now - anchor).num_seconds().max(0) as f32) / 86_400.0;
-                            let r = retrievability(elapsed_days, node.strength.stability);
-                            let recalled_s = update_stability_on_recall(
-                                node.strength.stability,
-                                node.strength.difficulty,
-                                r,
-                            );
-                            node.strength.stability =
-                                (recalled_s * 1.5).clamp(FSRS_MIN_STABILITY, FSRS_MAX_STABILITY);
-                            node.strength.last_review = Some(now);
-                        } else if rpe <= -0.65 {
-                            node.strength.stability = update_stability_on_lapse(
-                                node.strength.stability,
-                                node.strength.difficulty,
-                            );
-                            node.strength.last_review = Some(now);
-                        }
+                if !node.metadata.is_object() {
+                    node.metadata = json!({});
+                }
+                if let Value::Object(ref mut map) = node.metadata {
+                    map.insert("last_rpe".to_string(), json!(rpe_round));
+                    if rpe >= 0.65 {
+                        map.remove("l5_rpe_alert");
+                    } else if rpe <= -0.65 {
+                        map.insert("l5_rpe_alert".to_string(), json!(true));
                     }
+                }
+
+                if rpe >= 0.65 {
+                    if matches!(node.layer, MemoryLayer::Sensory | MemoryLayer::Working) {
+                        node.layer = MemoryLayer::LongTerm;
+                    }
+                    let anchor = node.strength.last_review.unwrap_or(node.created_at);
+                    let elapsed_days = ((now - anchor).num_seconds().max(0) as f32) / 86_400.0;
+                    let r = retrievability(elapsed_days, node.strength.stability);
+                    let recalled_s = update_stability_on_recall(
+                        node.strength.stability,
+                        node.strength.difficulty,
+                        r,
+                    );
+                    node.strength.stability =
+                        (recalled_s * 1.5).clamp(FSRS_MIN_STABILITY, FSRS_MAX_STABILITY);
+                    node.strength.last_review = Some(now);
+                } else if rpe <= -0.65 {
+                    node.strength.stability = update_stability_on_lapse(
+                        node.strength.stability,
+                        node.strength.difficulty,
+                    );
+                    node.strength.last_review = Some(now);
                 }
             }
         }

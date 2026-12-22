@@ -1,24 +1,43 @@
 pub mod cerebellum_mlp;
 pub mod codec;
+pub mod fork;
 pub mod loss;
+pub mod math_ops;
 pub mod mlp;
+pub mod projector;
 pub mod trajectory;
 
 use std::sync::Arc;
 
 pub use cerebellum_mlp::{
-    stable_bce_with_logits, train_cerebellum_epochs, train_vision_bridge_epochs,
-    CerebellumPredictor, CerebellumSample, VisionBridgePredictor, ARCH_VERSION_CEREBELLUM,
-    ARCH_VERSION_VISION_BRIDGE, CLIP_EMBEDDING_DIM, DEFAULT_CEREBELLUM_HIDDEN,
+    ARCH_VERSION_CEREBELLUM, ARCH_VERSION_VISION_BRIDGE, CLIP_EMBEDDING_DIM, CerebellumPredictor,
+    CerebellumSample, DEFAULT_CEREBELLUM_HIDDEN, VisionBridgePredictor, stable_bce_with_logits,
+    train_cerebellum_epochs, train_vision_bridge_epochs,
 };
-pub use codec::{decode_cjep, encode_cjep, CjepPayload, CJEP_HEADER_BYTES, CJEP_MAGIC};
+pub use codec::{CJEP_HEADER_BYTES, CJEP_MAGIC, CjepPayload, decode_cjep, encode_cjep};
+pub use fork::{
+    ANCHOR_CORE_TAG, AdjudicateOutcome, BranchStatus, DEFAULT_FORK_TTL_DAYS, ForkBranch,
+    HISTORY_SIZE, HitlDecision, InwardAnalogyHit, ROLLOUT_HORIZON, adjudicate_branch,
+    inward_associate, rollout_counterfactual,
+};
 pub use loss::{
-    compute_batch_loss_and_grads, train_epochs, LossConfig, TrainBurstSummary, TrainSample,
+    LossConfig, TrainBurstSummary, TrainSample, compute_batch_loss_and_grads, train_epochs,
 };
-pub use mlp::{AdamW, ForwardCache, MicroJepaPredictor, ARCH_VERSION_ASSOCIATIVE};
+pub use math_ops::{
+    axpy_f32_8x, dot_f32_8x, gelu_tanh_bwd, gelu_tanh_fwd, l2_normalize_in_place, layernorm_bwd,
+    layernorm_fwd, matvec_add_bias,
+};
+pub use mlp::{ARCH_VERSION_ASSOCIATIVE, AdamW, ForwardCache, MicroJepaPredictor};
+pub use projector::{
+    ARCH_VERSION_PROJECTOR, LatentProjector, MODEL_KEY_PROJECTOR, MODEL_KEY_PROJECTOR_SHADOW,
+    PROJECTOR_HIDDEN_DIM, PROJECTOR_IN_DIM, PROJECTOR_OUT_DIM, PROJECTOR_PARAM_COUNT,
+    ProjectorCache, ProjectorHandle, ProjectorState, ProjectorTrainSummary, SIGREG_KNOTS,
+    SIGREG_T_MAX, effective_rank_bp, sample_sigreg_projections, tc_sigreg_loss_and_grad,
+    tc_sigreg_loss_and_grad_with_proj, temporal_center, train_projector_epochs,
+};
 pub use trajectory::{
-    compute_surprise_z, TrajectoryBuffer, SURPRISE_VAR_FLOOR, TRAJECTORY_MAX_AGE_SECS,
-    TRAJECTORY_MIN_CTX_NORM, TRAJECTORY_TAU_SECS, TRAJECTORY_WINDOW,
+    SURPRISE_VAR_FLOOR, TRAJECTORY_MAX_AGE_SECS, TRAJECTORY_MIN_CTX_NORM, TRAJECTORY_TAU_SECS,
+    TRAJECTORY_WINDOW, TrajectoryBuffer, compute_surprise_z,
 };
 
 pub const MODEL_KEY_ASSOCIATIVE: &str = "associative_v1";
@@ -277,7 +296,7 @@ pub fn maturity_gamma(step_count: u64, ema_loss: f32, eff_batch_size: usize) -> 
 mod tests {
     use super::*;
     use crate::storage::vector::cosine;
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
 
     #[test]
     fn jepa_param_count_and_cjep_codec_roundtrip() {

@@ -5,25 +5,27 @@
 <h1>CerebroCortex-RS</h1>
 
 <p><strong>Pure-Rust cognitive &amp; predictive memory substrate for autonomous AI agents.</strong><br>
-ACT-R + FSRS forgetting math · Collins &amp; Loftus spreading activation · Pure-Rust Micro-JEPA latent predictors · Layer-5 pyramidal cortical plasticity · 8-phase Dream consolidation · Lucida dual-observatory — one binary, one SQLite file.</p>
+ACT-R + FSRS forgetting math · Deterministic spreading activation · Pure-Rust Micro-JEPA + TC-LeWM + Fork-JEPA · HOPE online fast weights &amp; CMS · Layer-5 pyramidal plasticity · 9-phase Dream consolidation · 6-lens Lucida observatory — one binary, one SQLite file.</p>
 
 <p>
 <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/core_license-MIT-blue"></a>
-<a href="Cargo.toml"><img alt="Rust Workspace" src="https://img.shields.io/badge/rust-5_crates-orange?logo=rust&logoColor=white"></a>
-<a href="https://github.com/buckster123/CerebroCortex-RS/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/buckster123/CerebroCortex-RS/ci.yml?label=ci"></a>
-<a href="#67-tool-mcp-surface"><img alt="MCP Tools" src="https://img.shields.io/badge/MCP_tools-67%2F67-22c55e"></a>
-<a href="#verification--test-matrix"><img alt="Tests" src="https://img.shields.io/badge/tests-338_passing-22c55e"></a>
-<a href="https://buckster123.github.io/CerebroCortex-RS/"><img alt="Live Showcase" src="https://img.shields.io/badge/web_showcase-Lucida_Pages-3a7de0"></a>
+<a href="Cargo.toml"><img alt="Rust Workspace" src="https://img.shields.io/badge/rust-7_crates_Edition_2024-orange?logo=rust&logoColor=white"></a>
+<a href="crates/cerebro/src/lib.rs"><img alt="Pure Safe Rust" src="https://img.shields.io/badge/unsafe_code-forbid_(0)-22c55e"></a>
+<a href="https://github.com/yangguanjia/CerebroCortex-RS/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/yangguanjia/CerebroCortex-RS/ci.yml?label=ci"></a>
+<a href="#72-tool-mcp-surface"><img alt="MCP Tools" src="https://img.shields.io/badge/MCP_tools-72%2F72-22c55e"></a>
+<a href="#verification--test-matrix"><img alt="Tests" src="https://img.shields.io/badge/tests-391%2B_passing-22c55e"></a>
+<a href="crates/cerebro-math/receipts"><img alt="Formal Proofs" src="https://img.shields.io/badge/Anneal_proofs-9%2F9_%E2%88%80_verified-6366f1"></a>
 </p>
 
 <p>
-<a href="https://buckster123.github.io/CerebroCortex-RS/"><strong>Live Web Showcase</strong></a> ·
+<a href="CHANGELOG.md"><strong>What's New (v0.1.0)</strong></a> ·
+<a href="DEPLOY.md"><strong>Deployment</strong></a> ·
+<a href="docs/MODELS.md"><strong>17-Model Catalog</strong></a> ·
 <a href="#60-second-quick-start">Quick Start</a> ·
 <a href="#architecture--surfaces">Architecture</a> ·
 <a href="#cognitive-micro-jepa--layer-5-pipeline">Micro-JEPA &amp; Layer-5</a> ·
-<a href="#8-phase-dream-consolidation--skill-evolution">Dream &amp; Evolution</a> ·
-<a href="#live-field-telemetry--micro-jepa-ledger">Field Telemetry</a> ·
-<a href="#67-tool-mcp-surface">67 MCP Tools</a> ·
+<a href="#9-phase-dream-consolidation--skill-evolution">Dream &amp; Evolution</a> ·
+<a href="#72-tool-mcp-surface">MCP Tools</a> ·
 <a href="#documentation-map">Docs</a>
 </p>
 
@@ -32,7 +34,28 @@ ACT-R + FSRS forgetting math · Collins &amp; Loftus spreading activation · Pur
 ---
 
 > [!NOTE]
-> **Zero-Bloat Cognitive Physics:** Every activation curve, 2-hop graph spread, multi-head Micro-JEPA predictor, and Layer-5 dendritic gating rule executes in **100% deterministic pure Rust** (`f32` slices over bundled SQLite WAL + `sqlite-vec` cosine ANN + FTS5 BM25 + `petgraph`) — zero Python runtime, zero PyTorch/CUDA/Candle. Idles at **~23 MB RSS** in Nano tier (`CEREBRO_EMBED_MODEL=""`) or **~275 MB RSS** with local `BAAI/bge-small-en-v1.5` (`384`-dim). Optional LLM synthesis targets **Google Gemini (`v1beta` SSE)** and OpenAI-compatible routers (`ApexRouter`) first, degrading cleanly offline when unconfigured.
+> **Zero-Bloat, Zero-`unsafe` Cognitive Physics:** Every activation curve, deterministic graph spread, vector cosine scan, Micro-JEPA / TC-LeWM predictor, HOPE fast-weight update, and Layer-5 dendritic gating rule executes in **100% `#![forbid(unsafe_code)]` Rust (Edition 2024)** over bundled SQLite WAL + lock-free SoA `PureVecIndex` + FTS5 BM25 + `petgraph` — zero `sqlite-vec` C extension, zero Python runtime, zero PyTorch/CUDA/Candle. Runs in **Nano** tier (`--no-default-features` / `CEREBRO_EMBED_MODEL=""`) or with any **384-dim / MRL multilingual ONNX model** hot-swapped live (default: `ibm-granite/granite-embedding-97m-multilingual-r2` INT8, 32K context; fallback: `intfloat/multilingual-e5-small` INT8). Optional LLM synthesis targets **Google Gemini (`v1beta` SSE)** and OpenAI-compatible routers, degrading cleanly offline when unconfigured.
+
+## What's New in `v0.1.0`
+
+| Area | What Was Added | Why It Matters |
+|---|---|---|
+| **Pure Safe & Lock-Free Core** | Edition 2024, `#![forbid(unsafe_code)]` (0 handwritten `unsafe`, 0 production panics), `PureVecIndex` (`ArcSwap` SoA 384d + 128d SIMD replacing `sqlite-vec`), SQLite read/write split + async access reinforcement | Eliminates the sole `unsafe` C FFI block & single-connection lock contention (`10k × 384d` scan **p95 = 3.4 ms**; `10k × 128d` **1.4 ms**) |
+| **384-dim Multilingual Hot-Swap** | `EmbeddingProfile` registry (17+ models), 4-step anti-corruption live `switch_embedding_profile`, E5 `query:`/`passage:` separation, CJK/Markdown dynamic chunker, cross-arch `scripts/pull-model.sh` (x86_64 + ARM64) | Switch embedding models at runtime with zero schema changes and zero coordinate-space corruption; full multilingual & 32K context support |
+| **HOPE Online Plasticity & CMS** | `hope/{clock,fast_matrix,cms,curiosity,sleep}.rs`: 3-tier `LevelClock`, Novelty×PE 4-quadrant `SurpriseGate`, lock-free 64 KiB `128×128` Titans Delta `FastMatrix` (`2.37 µs` predict / `25.3 µs` update), 3-level `CmsHandle`, curiosity `ProactiveImpulse`, homeostatic tuning, **Dream Phase 9** sleep consolidation | Gives agents microsecond online test-time adaptation during conversations and bounded nightly consolidation without slow layers polluting fast readout |
+| **TC-LeWM, Fork-JEPA & Bi-Temporal** | `jepa/{math_ops,projector,fork}.rs`: Temporally Centered SIGReg `384→128` projector (`< 50 µs`), 3-step counterfactual `ForkBranch` (7-day TTL + HITL + `dream::variation`), 128d PAM Inward analogy, chronological 80/20 **Shadow Gate**, bi-temporal `valid_from`/`valid_to`/`superseded_by` + `sovereign_supersede` | Prevents representation collapse while preserving residual variance; retires outdated facts cleanly so stale memories stop hijacking recall |
+| **Formal Verification (`cerebro-math`)** | Zero-dependency `#![no_std]` crate `crates/cerebro-math` with **9/9 universal `∀` `cargo anneal` Receipt v3 proofs** (`ExecSeal Tier 1`, `0 sorry`, standard Lean axioms only) | Machine-verifies visibility non-leakage, `anchor:core` write protection, FSRS/alpha bounds, 384-dim guard, quadrant partitioning, and Shadow Gate promotion |
+| **6-Lens Observatory & Brainstem** | Expanded to **72 MCP tools**, REST `/hope/telemetry`, `/jepa/forks`, `/hitl/adjudicate`, `/model/switch`, SSE `hope_tick` & `proactive_impulse`, CLI `model`/`hope`/`hitl`/`supersede`, and **6-lens `ui-slint`** (isolated via D8 thin bindings crate `ui-slint/bindings`) | Live visibility into HOPE ticks, fast-matrix energy, Novelty×PE quadrants, L5 bursts, and one-click HITL branch adjudication |
+
+```bash
+# Pull the default multilingual 32K-context model (auto-detects x86_64 / ARM64 + SHA-256)
+./scripts/pull-model.sh granite
+# Build & verify locally
+cargo build --release --locked
+./target/release/cerebro model list && ./target/release/cerebro hope status
+```
+
+See **[CHANGELOG.md](CHANGELOG.md)** for full release notes, **[docs/MODELS.md](docs/MODELS.md)** for all 17 hot-swappable 384-dim/MRL models, and **[DEPLOY.md](DEPLOY.md)** for cross-platform deployment.
 
 ## Why CerebroCortex-RS Exists
 
@@ -69,8 +92,8 @@ Zero-DDL cortical integration connecting bottom-up evidence to top-down context:
 </td>
 <td valign="top">
 
-### 🌙 8-Phase Dream &amp; Darwinian Skills
-`dream_run` replays unconsolidated episodes, trains Micro-JEPA predictors, extracts patterns &amp; schemas, ranks same-niche procedures by **95% Wilson lower bound** (`skill_champion`), mutates/merges contenders, prunes stale sensory nodes &amp; expired nascent spines, and runs adaptive $\eta_{\text{rem}} \in [1.0, 1.8]$ 3-hop REM recombination.
+### 🌙 9-Phase Dream &amp; Darwinian Skills
+`dream_run` replays unconsolidated episodes, trains Micro-JEPA &amp; TC-LeWM predictors, extracts patterns &amp; schemas, runs counterfactual Fork-JEPA variation, ranks same-niche procedures by **95% Wilson lower bound** (`skill_champion`), prunes stale sensory nodes &amp; expired nascent spines, runs adaptive $\eta_{\text{rem}} \in [1.0, 1.8]$ 3-hop REM recombination, and executes **Phase 9 HOPE sleep consolidation** (fast-to-slow CMS transfer + bounded fast-matrix contraction + homeostatic tuning).
 
 </td>
 </tr>
@@ -96,8 +119,9 @@ Inspect the night-sky memory atlas, live 2-hop spreading traces, apical bursts, 
 
 ```bash
 # 1. Clone & build the release binaries
-git clone https://github.com/buckster123/CerebroCortex-RS.git
+git clone https://github.com/yangguanjia/CerebroCortex-RS.git
 cd CerebroCortex-RS
+./scripts/pull-model.sh granite   # or: e5 | both (skip for Nano tier)
 cargo build --release --locked
 
 # Optional: install cerebro-mcp, cerebro-api, cerebro, and cerebro-ui into ~/.local/bin/
@@ -222,7 +246,7 @@ flowchart LR
 
 ---
 
-## 8-Phase Dream Consolidation &amp; Skill Evolution
+## 9-Phase Dream Consolidation &amp; Skill Evolution
 
 `dream_run` executes in a strict consolidation-to-selection sequence (`skill_competition` runs immediately before `pruning` so newly-dominated rivals at the `0.25` salience floor can be retired in the same cycle):
 
@@ -276,9 +300,9 @@ We track how the pure-Rust Micro-JEPA predictors and Layer-5 plasticity rules be
 
 ---
 
-## 67-Tool MCP Surface
+## 72-Tool MCP Surface
 
-All **67 tools** ship fully implemented over newline-delimited JSON-RPC 2.0 (`"2024-11-05"`), compatible out of the box with Google Antigravity (`agy` `server/discover` → `initialize` handshake), Gemini CLI, Claude Code, Cursor, and [`ApexOS-RS`](https://github.com/buckster123/ApexOS-RS) `agentd`.
+All **72 tools** ship fully implemented over newline-delimited JSON-RPC 2.0 (`"2024-11-05"`), compatible out of the box with Google Antigravity (`agy` `server/discover` → `initialize` handshake), Gemini CLI, Claude Code, Cursor, and [`ApexOS-RS`](https://github.com/buckster123/ApexOS-RS) `agentd` (67 core tools + `sovereign_supersede`, `hope_status`, `hope_sleep`, `jepa_forks`, `hitl_adjudicate`).
 
 <details>
 <summary><b>Expand all 67 MCP tools by category</b></summary>
@@ -349,7 +373,10 @@ cargo test --workspace --locked
 | Document | Scope |
 | :--- | :--- |
 | [**Live Web Showcase (`GitHub Pages`)**](https://buckster123.github.io/CerebroCortex-RS/) | Interactive Lucida night-sky architecture explorer &amp; live telemetry board (`site/`) |
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Deep cognitive math, 13-table SQLite schema, 8-phase Dream reference &amp; 67-tool map |
+| [`CHANGELOG.md`](CHANGELOG.md) | `v0.1.0` full release notes &amp; verified architectural upgrades |
+| [`DEPLOY.md`](DEPLOY.md) | Cross-platform deployment (Linux x86_64/ARM64, macOS, Windows, Nano/Headless/UI) |
+| [`docs/MODELS.md`](docs/MODELS.md) | Complete 17-model 384-dim/MRL catalog, `pull-model.sh`, and 4-step live hot-swap protocol |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Deep cognitive math, SQLite schema, Dream reference &amp; MCP tool map |
 | [`docs/CHARTER.md`](docs/CHARTER.md) | Binding architectural &amp; licensing decisions (`D1`–`D16`) |
 | [`docs/UI-DESIGN.md`](docs/UI-DESIGN.md) | Lucida 5-lens Canvas2D web &amp; native Slint observatory specification |
 | [`docs/jepa/GROUNDING_MAP.md`](docs/jepa/GROUNDING_MAP.md) | Micro-JEPA `CJEP` binary codec, 8-slot `TransitionCondition` &amp; numerical guards |

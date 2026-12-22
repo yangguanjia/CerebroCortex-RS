@@ -1,14 +1,16 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use anyhow::Result;
 use cerebro::{
+    CerebroCortex,
     models::AssociativeLink,
     types::{AgentId, LinkType, MemoryId, MemoryType, VisibilityScope},
-    CerebroCortex,
 };
 use chrono::Utc;
 use clap::{Parser, Subcommand};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 // ---------------------------------------------------------------------------
 // CLI root
@@ -38,12 +40,21 @@ enum Command {
         content: String,
         #[arg(long, default_value = "semantic")]
         memory_type: String,
-        #[arg(long, value_delimiter = ',')]
+        #[arg(long, alias = "tag", value_delimiter = ',')]
         tags: Vec<String>,
         #[arg(long)]
         salience: Option<f64>,
         #[arg(long)]
         visibility: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bi-temporal A > C sovereign overwrite of an existing memory
+    Supersede {
+        old_id: String,
+        content: String,
+        #[arg(long)]
+        reason: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -53,6 +64,8 @@ enum Command {
         #[arg(short = 'n', long, default_value = "10")]
         top: usize,
         #[arg(long)]
+        include_superseded: bool,
+        #[arg(long)]
         json: bool,
     },
     /// Get a memory by ID
@@ -61,12 +74,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Soft-delete a memory (reversible from trash; use `cerebro purge <id>` for permanent deletion)
+    /// Soft-delete a memory (reversible from trash; alias: `forget`; use `cerebro purge <id>` for permanent deletion)
+    #[command(visible_alias = "forget")]
     Delete {
         id: String,
         /// Retained for backward CLI script compatibility; still soft-deletes (`H-14` / `R-01`).
         #[arg(long)]
         force: bool,
+    },
+    /// Ingest a file (markdown/text/json/csv/html/pdf/image) into memory
+    Ingest {
+        file_path: String,
+        #[arg(long, alias = "tag", value_delimiter = ',')]
+        tags: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Permanently hard-delete a memory and its links/versions (`H-14` / `R-01`)
     Purge { id: String },
@@ -162,6 +184,21 @@ enum Command {
     Dream {
         #[command(subcommand)]
         cmd: DreamCmd,
+    },
+    /// HOPE nested-learning clock & fast-matrix inspection
+    Hope {
+        #[command(subcommand)]
+        cmd: HopeCmd,
+    },
+    /// Embedding model profile registry, hot-swap & verification
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCmd,
+    },
+    /// Human-in-the-loop counterfactual fork adjudication
+    Hitl {
+        #[command(subcommand)]
+        cmd: HitlCmd,
     },
 }
 
@@ -331,13 +368,79 @@ enum ProcedureCmd {
 enum DreamCmd {
     /// Run a consolidation cycle
     Run {
-        #[arg(long, default_value = "20")]
+        #[arg(long, alias = "budget", default_value = "20")]
         max_llm_calls: usize,
         #[arg(long)]
         json: bool,
     },
     /// Show the last dream report
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HopeCmd {
+    /// Show HOPE LevelClock, FastMatrix, and recent latent_state observations
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run HOPE Phase-9 sleep consolidation (fast->CMS transfer, shrinkage, expired fork cleanup)
+    Sleep {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run bounded homeostatic hyperparameter tuning (basal_floor stays constant-locked)
+    Tune {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModelCmd {
+    /// List preset embedding profiles (Tier 0-4) and mark the active profile
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hot-swap the active embedding profile via the 4-step anti-contamination protocol
+    Switch {
+        profile_id: String,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the active embedding profile, local ONNX artifacts, and runtime handle
+    Verify {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum HitlCmd {
+    /// List counterfactual ForkBranches (optionally filtered by status)
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(short = 'n', long, default_value = "50")]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a ForkBranch and promote it into formal memory
+    Approve {
+        branch_id: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reject a ForkBranch permanently (`rejected_by_hitl`)
+    Reject {
+        branch_id: String,
         #[arg(long)]
         json: bool,
     },
@@ -361,8 +464,8 @@ fn out(v: &Value, as_json: bool) {
         match v {
             Value::String(s) => println!("{s}"),
             Value::Array(a) => a.iter().for_each(|x| out(x, false)),
-            Value::Object(_) => {
-                for (k, val) in v.as_object().unwrap() {
+            Value::Object(map) => {
+                for (k, val) in map {
                     let display = match val {
                         Value::String(s) => s.clone(),
                         Value::Number(n) => n.to_string(),
@@ -591,8 +694,31 @@ async fn execute_cli(cli: Cli, brain: Arc<CerebroCortex>) -> Result<()> {
             }
         }
 
-        Command::Recall { query, top, json } => {
-            let results = brain.recall(&query, top, scope(ag)).await?;
+        Command::Supersede {
+            old_id,
+            content,
+            reason,
+            json,
+        } => {
+            let node = brain
+                .sovereign_supersede(&MemoryId(old_id.clone()), content, reason, &scope(ag))
+                .await?;
+            if json {
+                out(&serde_json::to_value(&node)?, true);
+            } else {
+                println!("superseded {} -> {}", old_id, node.id.0);
+            }
+        }
+
+        Command::Recall {
+            query,
+            top,
+            include_superseded,
+            json,
+        } => {
+            let results = brain
+                .recall_with_history(&query, top, scope(ag), include_superseded)
+                .await?;
             if json {
                 let arr: Vec<Value> = results
                     .iter()
@@ -605,6 +731,39 @@ async fn execute_cli(cli: Cli, brain: Arc<CerebroCortex>) -> Result<()> {
                 for (node, score) in &results {
                     println!("[{score:.3}] {} — {}", node.id.0, node.content);
                 }
+            }
+        }
+
+        Command::Ingest {
+            file_path,
+            tags,
+            json,
+        } => {
+            let report = cerebro::ingest::ingest_file(
+                &brain,
+                std::path::Path::new(&file_path),
+                tags,
+                scope(ag),
+            )
+            .await?;
+            cli_audit(
+                &brain,
+                ag,
+                "ingest_file",
+                None,
+                Some(&format!(
+                    "{} ({} imported)",
+                    file_path, report.memories_imported
+                )),
+            )
+            .await;
+            if json {
+                out(&serde_json::to_value(&report)?, true);
+            } else {
+                println!(
+                    "ingested {} ({} imported, {} skipped)",
+                    report.file, report.memories_imported, report.memories_skipped
+                );
             }
         }
 
@@ -1235,6 +1394,244 @@ async fn execute_cli(cli: Cli, brain: Arc<CerebroCortex>) -> Result<()> {
                 out(&v, json);
             }
         },
+
+        Command::Hope { cmd } => match cmd {
+            HopeCmd::Status { json } => {
+                let v = brain.hope_status().await?;
+                out(&v, json);
+            }
+            HopeCmd::Sleep { json } => {
+                let report = brain.run_hope_sleep(&scope(ag)).await?;
+                cli_audit(
+                    &brain,
+                    ag,
+                    "hope_sleep",
+                    None,
+                    Some(&format!(
+                        "patterns={} promoted={} purged={}",
+                        report.patterns_extracted,
+                        report.long_term_promoted,
+                        report.expired_forks_purged
+                    )),
+                )
+                .await;
+                let v = serde_json::to_value(&report)?;
+                out(&v, json);
+            }
+            HopeCmd::Tune { json } => {
+                let report = brain.homeostatic_tune_hope().await?;
+                cli_audit(
+                    &brain,
+                    ag,
+                    "hope_tune",
+                    None,
+                    Some(&format!(
+                        "alpha={:.3}->{:.3} samples={}",
+                        report.old_alpha, report.new_alpha, report.samples_analyzed
+                    )),
+                )
+                .await;
+                let v = serde_json::to_value(&report)?;
+                out(&v, json);
+            }
+        },
+
+        Command::Model { cmd } => match cmd {
+            ModelCmd::List { json } => {
+                let tel = brain.hope_telemetry().await?;
+                let active_id = tel["active_embed_profile_id"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string();
+                let profiles = cerebro::config::preset_embedding_profiles();
+                if json {
+                    let arr: Vec<Value> = profiles
+                        .iter()
+                        .map(|p| {
+                            let local_exists = p
+                                .local_dir
+                                .as_ref()
+                                .map(|d| d.is_dir())
+                                .unwrap_or(p.tier == 0);
+                            json!({
+                                "id": p.id,
+                                "tier": p.tier,
+                                "native_dim": p.native_dim,
+                                "target_dim": p.target_dim,
+                                "max_tokens": p.max_tokens,
+                                "active": p.id.eq_ignore_ascii_case(&active_id),
+                                "local_ready": local_exists,
+                            })
+                        })
+                        .collect();
+                    out(
+                        &json!({ "active_profile_id": active_id, "profiles": arr }),
+                        true,
+                    );
+                } else {
+                    println!("active profile: {active_id}");
+                    for p in &profiles {
+                        let mark = if p.id.eq_ignore_ascii_case(&active_id) {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        println!(
+                            "  {mark} [T{}] {} ({}d -> {}d, max_tokens={})",
+                            p.tier, p.id, p.native_dim, p.target_dim, p.max_tokens
+                        );
+                    }
+                }
+            }
+            ModelCmd::Switch {
+                profile_id,
+                force,
+                json,
+            } => {
+                let profile = cerebro::config::resolve_embedding_profile(&profile_id)
+                    .ok_or_else(|| anyhow::anyhow!("unknown embedding profile '{profile_id}'"))?;
+                let report = brain
+                    .switch_embedding_profile_with_options(&profile, force)
+                    .await?;
+                cli_audit(
+                    &brain,
+                    ag,
+                    "model_switch",
+                    None,
+                    Some(&format!("profile={} force={force}", profile.id)),
+                )
+                .await;
+                let v = serde_json::to_value(&report)?;
+                out(&v, json);
+            }
+            ModelCmd::Verify { json } => {
+                let tel = brain.hope_telemetry().await?;
+                let active_id = tel["active_embed_profile_id"]
+                    .as_str()
+                    .unwrap_or("none")
+                    .to_string();
+                let resolved = cerebro::config::resolve_embedding_profile(&active_id);
+                let embedder_loaded = brain
+                    .storage
+                    .read()
+                    .await
+                    .vector
+                    .embedder_handle()
+                    .is_some();
+                let local_onnx_present = resolved
+                    .as_ref()
+                    .and_then(|p| match (&p.local_dir, &p.onnx_filename) {
+                        (Some(dir), Some(f)) => Some(dir.join(f).is_file() || dir.is_dir()),
+                        _ => None,
+                    })
+                    .unwrap_or(active_id.eq_ignore_ascii_case("none"));
+                let ok = resolved.is_some()
+                    && (active_id.eq_ignore_ascii_case("none")
+                        || embedder_loaded
+                        || local_onnx_present);
+                let report = json!({
+                    "active_profile_id": active_id,
+                    "resolved": resolved.is_some(),
+                    "embedder_loaded": embedder_loaded,
+                    "local_onnx_present": local_onnx_present,
+                    "verified": ok,
+                });
+                out(&report, json);
+            }
+        },
+
+        Command::Hitl { cmd } => match cmd {
+            HitlCmd::List {
+                status,
+                limit,
+                json,
+            } => {
+                let status_filter = status
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(cerebro::jepa::BranchStatus::from_str_lossy);
+                let forks = brain.list_forks(status_filter, limit.clamp(1, 200)).await?;
+                let now = Utc::now();
+                let arr: Vec<Value> = forks
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "branch_id": b.branch_id,
+                            "parent_memory_id": b.parent_memory_id.0,
+                            "condition_label": b.condition_label,
+                            "expected_value_score": b.expected_value_score,
+                            "status": b.status.as_str(),
+                            "created_at": b.created_at.to_rfc3339(),
+                            "ttl_expires_at": b.ttl_expires_at.to_rfc3339(),
+                            "ttl_remaining_secs": (b.ttl_expires_at - now).num_seconds().max(0),
+                        })
+                    })
+                    .collect();
+                if json {
+                    out(&json!({ "forks": arr }), true);
+                } else if forks.is_empty() {
+                    println!("no counterfactual forks found");
+                } else {
+                    for b in &forks {
+                        let rem = (b.ttl_expires_at - now).num_seconds().max(0);
+                        println!(
+                            "  {} [{}] parent={} cond={} score={:.3} ttl={}s",
+                            b.branch_id,
+                            b.status.as_str(),
+                            b.parent_memory_id.0,
+                            b.condition_label,
+                            b.expected_value_score,
+                            rem
+                        );
+                    }
+                }
+            }
+            HitlCmd::Approve { branch_id, json } => {
+                let outcome = brain
+                    .adjudicate_fork(
+                        &branch_id,
+                        cerebro::jepa::HitlDecision::Approve,
+                        true,
+                        scope(ag),
+                    )
+                    .await?;
+                cli_audit(
+                    &brain,
+                    ag,
+                    "hitl_adjudicate",
+                    outcome
+                        .promoted_memory_id
+                        .as_ref()
+                        .map(|m| m.0.as_str())
+                        .or(Some(branch_id.as_str())),
+                    Some("approve"),
+                )
+                .await;
+                let v = serde_json::to_value(&outcome)?;
+                out(&v, json);
+            }
+            HitlCmd::Reject { branch_id, json } => {
+                let outcome = brain
+                    .adjudicate_fork(
+                        &branch_id,
+                        cerebro::jepa::HitlDecision::Reject,
+                        true,
+                        scope(ag),
+                    )
+                    .await?;
+                cli_audit(
+                    &brain,
+                    ag,
+                    "hitl_adjudicate",
+                    Some(branch_id.as_str()),
+                    Some("reject"),
+                )
+                .await;
+                let v = serde_json::to_value(&outcome)?;
+                out(&v, json);
+            }
+        },
     }
 
     Ok(())
@@ -1406,5 +1803,79 @@ mod tests {
         assert_eq!(id, "FORGE");
         assert_eq!(name, "Cerebro Substrate Agent");
         assert_eq!(sym, "⚒");
+    }
+
+    #[tokio::test]
+    async fn wave3_cli_model_hope_and_hitl_commands_execute() {
+        let (brain, _dir) = make_brain().await;
+
+        let model_list = Cli::try_parse_from(["cerebro", "model", "list", "--json"]).unwrap();
+        execute_cli(model_list, Arc::clone(&brain)).await.unwrap();
+
+        let model_verify = Cli::try_parse_from(["cerebro", "model", "verify", "--json"]).unwrap();
+        execute_cli(model_verify, Arc::clone(&brain)).await.unwrap();
+
+        let model_switch_bad = Cli::try_parse_from([
+            "cerebro",
+            "model",
+            "switch",
+            "nonexistent/model-v999",
+            "--json",
+        ])
+        .unwrap();
+        assert!(
+            execute_cli(model_switch_bad, Arc::clone(&brain))
+                .await
+                .is_err()
+        );
+
+        let hope_sleep = Cli::try_parse_from(["cerebro", "hope", "sleep", "--json"]).unwrap();
+        execute_cli(hope_sleep, Arc::clone(&brain)).await.unwrap();
+
+        let hope_tune = Cli::try_parse_from(["cerebro", "hope", "tune", "--json"]).unwrap();
+        execute_cli(hope_tune, Arc::clone(&brain)).await.unwrap();
+
+        let mem = brain
+            .remember(
+                "cli hitl fork seed memory",
+                Some(MemoryType::Semantic),
+                None,
+                None,
+                scope(Some("FORGE")),
+            )
+            .await
+            .unwrap();
+        let forks = brain
+            .fork_counterfactual(&mem.id, "cond_alpha", "cond_beta")
+            .await
+            .unwrap();
+        assert_eq!(forks.len(), 2);
+
+        let hitl_list = Cli::try_parse_from(["cerebro", "hitl", "list", "--json"]).unwrap();
+        execute_cli(hitl_list, Arc::clone(&brain)).await.unwrap();
+
+        let hitl_approve = Cli::try_parse_from([
+            "cerebro",
+            "--agent",
+            "FORGE",
+            "hitl",
+            "approve",
+            &forks[0].branch_id,
+            "--json",
+        ])
+        .unwrap();
+        execute_cli(hitl_approve, Arc::clone(&brain)).await.unwrap();
+
+        let hitl_reject = Cli::try_parse_from([
+            "cerebro",
+            "--agent",
+            "FORGE",
+            "hitl",
+            "reject",
+            &forks[1].branch_id,
+            "--json",
+        ])
+        .unwrap();
+        execute_cli(hitl_reject, Arc::clone(&brain)).await.unwrap();
     }
 }

@@ -1,23 +1,25 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use anyhow::Result;
 use axum::{
+    Json, Router,
     extract::{Path, Query, Request, State},
-    http::{header, StatusCode},
+    http::{StatusCode, header},
     middleware::Next,
     response::IntoResponse,
     routing::{delete, get, post},
-    Json, Router,
 };
 use cerebro::{
+    CerebroCortex,
     models::AssociativeLink,
     storage::ListFilter,
     types::{AgentId, LinkType, MemoryId, MemoryType, VisibilityScope},
-    CerebroCortex,
 };
 use chrono::Utc;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tracing::info;
 
 /// Constant-time string equality for auth tokens. Guards on length first
@@ -192,6 +194,15 @@ struct RecallReq {
     query: String,
     top_k: Option<usize>,
     agent_id: Option<String>,
+    #[serde(default)]
+    include_superseded: bool,
+}
+
+#[derive(Deserialize)]
+struct SupersedeReq {
+    content: String,
+    reason: Option<String>,
+    agent_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -292,6 +303,29 @@ fn default_max_llm_calls() -> usize {
     20
 }
 
+#[derive(Deserialize)]
+struct HitlAdjudicateReq {
+    branch_id: String,
+    decision: String,
+    edited_content: Option<String>,
+    agent_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ModelSwitchReq {
+    profile_id: String,
+    #[serde(default)]
+    force: bool,
+    agent_id: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ForksQuery {
+    status: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
 // ---------------------------------------------------------------------------
 // Query param structs
 // ---------------------------------------------------------------------------
@@ -348,7 +382,7 @@ async fn stats(State(brain): State<Brain>) -> AppResult {
     let last_surprise = brain
         .trajectory
         .lock()
-        .expect("trajectory mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .last_surprise_z()
         .map(round3);
     if let Some(jepa_obj) = v.get_mut("jepa").and_then(Value::as_object_mut) {
@@ -409,13 +443,147 @@ async fn remember(State(brain): State<Brain>, Json(req): Json<RememberReq>) -> A
 async fn recall(State(brain): State<Brain>, Json(req): Json<RecallReq>) -> AppResult {
     let scope = scope_from(req.agent_id.as_deref());
     let results = brain
-        .recall(&req.query, req.top_k.unwrap_or(10), scope)
+        .recall_with_history(
+            &req.query,
+            req.top_k.unwrap_or(10),
+            scope,
+            req.include_superseded,
+        )
         .await?;
     let arr: Vec<Value> = results
         .into_iter()
         .map(|(n, s)| json!({ "score": s, "memory": n }))
         .collect();
     Ok(Json(Value::Array(arr)))
+}
+
+// POST /memories/{id}/supersede
+async fn supersede_memory(
+    Path(id): Path<String>,
+    Query(q): Query<AgentQuery>,
+    State(brain): State<Brain>,
+    Json(req): Json<SupersedeReq>,
+) -> AppResult {
+    let agent = req.agent_id.as_deref().or(q.agent_id.as_deref());
+    let scope = scope_from(agent);
+    let node = brain
+        .sovereign_supersede(&MemoryId(id), req.content, req.reason, &scope)
+        .await?;
+    Ok(Json(serde_json::to_value(&node)?))
+}
+
+// GET /hope/status
+async fn hope_status(State(brain): State<Brain>) -> AppResult {
+    let status = brain.hope_status().await?;
+    Ok(Json(status))
+}
+
+fn fork_branch_to_json(branch: &cerebro::jepa::ForkBranch) -> Value {
+    let ttl_remaining_secs = (branch.ttl_expires_at - Utc::now()).num_seconds().max(0);
+    json!({
+        "branch_id": branch.branch_id,
+        "parent_memory_id": branch.parent_memory_id.0,
+        "condition_label": branch.condition_label,
+        "expected_value_score": round3(branch.expected_value_score),
+        "status": branch.status.as_str(),
+        "created_at": branch.created_at.to_rfc3339(),
+        "ttl_expires_at": branch.ttl_expires_at.to_rfc3339(),
+        "ttl_remaining_secs": ttl_remaining_secs,
+    })
+}
+
+// GET /hope/telemetry
+async fn hope_telemetry(State(brain): State<Brain>) -> AppResult {
+    let telemetry = brain.hope_telemetry().await?;
+    Ok(Json(telemetry))
+}
+
+// GET /jepa/forks
+async fn jepa_forks(Query(q): Query<ForksQuery>, State(brain): State<Brain>) -> AppResult {
+    let status_filter = q
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(cerebro::jepa::BranchStatus::from_str_lossy);
+    let forks = brain
+        .list_forks(status_filter, q.limit.clamp(1, 200))
+        .await?;
+    let arr: Vec<Value> = forks.iter().map(fork_branch_to_json).collect();
+    Ok(Json(json!({ "forks": arr })))
+}
+
+// POST /hitl/adjudicate
+async fn hitl_adjudicate(
+    State(brain): State<Brain>,
+    Json(req): Json<HitlAdjudicateReq>,
+) -> AppResult {
+    let decision = match req.decision.trim().to_ascii_lowercase().as_str() {
+        "approve" => cerebro::jepa::HitlDecision::Approve,
+        "reject" => cerebro::jepa::HitlDecision::Reject,
+        "edit" => {
+            let edited = req
+                .edited_content
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::bad_request("edited_content is required when decision is 'edit'")
+                })?;
+            cerebro::jepa::HitlDecision::Edit(edited.to_string())
+        }
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown decision '{other}' (expected approve|reject|edit)"
+            )));
+        }
+    };
+    let scope = scope_from(req.agent_id.as_deref());
+    let outcome = brain
+        .adjudicate_fork(&req.branch_id, decision, true, scope)
+        .await?;
+    audit(
+        &brain,
+        req.agent_id.as_deref(),
+        "hitl_adjudicate",
+        outcome
+            .promoted_memory_id
+            .as_ref()
+            .map(|m| m.0.as_str())
+            .or(Some(req.branch_id.as_str())),
+        Some(&format!(
+            "branch={} decision={}",
+            req.branch_id, req.decision
+        )),
+    )
+    .await;
+    let mut out = fork_branch_to_json(&outcome.branch);
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert(
+            "promoted_memory_id".to_string(),
+            json!(outcome.promoted_memory_id.as_ref().map(|m| m.0.as_str())),
+        );
+    }
+    Ok(Json(out))
+}
+
+// POST /model/switch
+async fn model_switch(State(brain): State<Brain>, Json(req): Json<ModelSwitchReq>) -> AppResult {
+    let profile = cerebro::config::resolve_embedding_profile(&req.profile_id).ok_or_else(|| {
+        ApiError::bad_request(format!("unknown embedding profile '{}'", req.profile_id))
+    })?;
+    let report = brain
+        .switch_embedding_profile_with_options(&profile, req.force)
+        .await?;
+    audit(
+        &brain,
+        req.agent_id.as_deref(),
+        "model_switch",
+        None,
+        Some(&format!("profile={} force={}", profile.id, req.force)),
+    )
+    .await;
+    Ok(Json(serde_json::to_value(&report)?))
 }
 
 // GET /memory/:id
@@ -708,10 +876,10 @@ async fn session_save(State(brain): State<Brain>, Json(req): Json<SessionSaveReq
         format!("priority:{priority}"),
         format!("session_type:{session_type}"),
     ];
-    if let Some(ref aid) = req.agent_id {
-        if !aid.is_empty() {
-            tags.push(format!("agent:{aid}"));
-        }
+    if let Some(ref aid) = req.agent_id
+        && !aid.is_empty()
+    {
+        tags.push(format!("agent:{aid}"));
     }
     let scope = scope_from(req.agent_id.as_deref());
     let node = brain
@@ -1308,10 +1476,15 @@ async fn events(
             Some(s) => s,
             None => brain.storage.read().await.sqlite.max_audit_id().await.unwrap_or(0),
         };
+        let mut last_hope_step: Option<u64> = None;
+        let mut seen_impulse_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut tick_count: u64 = 0;
         let mut tick = tokio::time::interval(poll);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
+            tick_count = tick_count.wrapping_add(1);
             let batch = brain.storage.read().await.sqlite
                 .list_audit_since(cursor, 200).await;
             match batch {
@@ -1331,6 +1504,55 @@ async fn events(
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!("/events poll failed: {e}");
+                }
+            }
+
+            if let Ok(tel) = brain.hope_telemetry().await {
+                let step = tel["clock"]["step"].as_u64().unwrap_or(0);
+                if last_hope_step != Some(step) {
+                    last_hope_step = Some(step);
+                    let tick_payload = json!({
+                        "step": step,
+                        "energy_norm": tel["fast_matrix"]["energy_norm"],
+                        "max_norm": tel["fast_matrix"]["max_norm"],
+                        "alpha": tel["fast_matrix"]["alpha"],
+                        "l5_bursts": tel["l5"]["bursts"],
+                        "l5_blocked": tel["l5"]["blocked"],
+                        "quadrants": {
+                            "topic_shift": tel["quadrants"]["topic_shift"],
+                            "novel_consistent": tel["quadrants"]["novel_consistent"],
+                            "familiar_surprise": tel["quadrants"]["familiar_surprise"],
+                            "redundant": tel["quadrants"]["redundant"],
+                        },
+                    });
+                    if let Ok(data) = serde_json::to_string(&tick_payload) {
+                        yield Ok::<_, std::convert::Infallible>(
+                            Event::default()
+                                .event("hope_tick")
+                                .data(data)
+                        );
+                    }
+                }
+            }
+
+            if (tick_count == 1 || tick_count.is_multiple_of(5))
+                && let Ok(impulses) = brain.scan_curiosity(&VisibilityScope::global()).await
+            {
+                if seen_impulse_ids.len() > 256 {
+                    seen_impulse_ids.clear();
+                }
+                let fresh: Vec<_> = impulses
+                    .into_iter()
+                    .filter(|imp| seen_impulse_ids.insert(imp.id.clone()))
+                    .collect();
+                if !fresh.is_empty()
+                    && let Ok(data) = serde_json::to_string(&fresh)
+                {
+                    yield Ok::<_, std::convert::Infallible>(
+                        Event::default()
+                            .event("proactive_impulse")
+                            .data(data)
+                    );
                 }
             }
         }
@@ -1872,6 +2094,12 @@ fn build_router(brain: Brain) -> Router {
             get(get_memory).put(update_memory).delete(delete_memory),
         )
         .route("/memory/{id}/versions", get(get_memory_versions))
+        .route("/memories/{id}/supersede", post(supersede_memory))
+        .route("/hope/status", get(hope_status))
+        .route("/hope/telemetry", get(hope_telemetry))
+        .route("/jepa/forks", get(jepa_forks))
+        .route("/hitl/adjudicate", post(hitl_adjudicate))
+        .route("/model/switch", post(model_switch))
         // Associate
         .route("/associate", post(associate))
         // Episodes
@@ -2000,16 +2228,16 @@ fn wrap_security_layers(app: Router, api_token: Arc<String>, loopback_only: bool
         let tok = api_token.clone();
         async move {
             // 1. DNS-rebinding guard when bound strictly to loopback (`C-04`).
-            if loopback_only {
-                if let Some(host_val) = req.headers().get(header::HOST) {
-                    let ok = host_val.to_str().is_ok_and(is_loopback_host);
-                    if !ok {
-                        return (
-                            StatusCode::FORBIDDEN,
-                            Json(json!({ "error": "forbidden Host header on loopback listener" })),
-                        )
-                            .into_response();
-                    }
+            if loopback_only
+                && let Some(host_val) = req.headers().get(header::HOST)
+            {
+                let ok = host_val.to_str().is_ok_and(is_loopback_host);
+                if !ok {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "forbidden Host header on loopback listener" })),
+                    )
+                        .into_response();
                 }
             }
 
@@ -2239,12 +2467,12 @@ mod tests {
         assert_eq!(coords.len(), 24);
         let xs_a: Vec<f32> = coords
             .iter()
-            .filter(|c| c.0 .0.starts_with('a'))
+            .filter(|c| c.0.0.starts_with('a'))
             .map(|c| c.1)
             .collect();
         let xs_b: Vec<f32> = coords
             .iter()
-            .filter(|c| c.0 .0.starts_with('b'))
+            .filter(|c| c.0.0.starts_with('b'))
             .map(|c| c.1)
             .collect();
         let mean_a = xs_a.iter().sum::<f32>() / xs_a.len() as f32;
@@ -2254,9 +2482,11 @@ mod tests {
             "clusters must separate on PC1: a={mean_a} b={mean_b}"
         );
         // Axes are normalized to [-1, 1].
-        assert!(coords
-            .iter()
-            .all(|c| c.1.abs() <= 1.001 && c.2.abs() <= 1.001));
+        assert!(
+            coords
+                .iter()
+                .all(|c| c.1.abs() <= 1.001 && c.2.abs() <= 1.001)
+        );
     }
 
     // The axum-0.8 brace-syntax pin: under 0.7 every `{param}` route was a
@@ -2478,5 +2708,104 @@ mod tests {
         assert!(resolve_bind_addrs("0.0.0.0:8765", true).await.is_ok());
         let (_, all_loop) = resolve_bind_addrs("127.0.0.1:8765", false).await.unwrap();
         assert!(all_loop);
+    }
+
+    #[tokio::test]
+    async fn wave3_rest_endpoints_telemetry_forks_hitl_and_model_switch() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = cerebro::config::Config {
+            db_path: dir.path().join("wave3_api.db"),
+            anthropic_key: None,
+            embed_model: "".into(),
+        };
+        let brain: Brain = Arc::new(CerebroCortex::new(config).await.unwrap());
+
+        let seed = brain
+            .remember(
+                "wave3 rest endpoint counterfactual parent seed",
+                Some(MemoryType::Semantic),
+                None,
+                None,
+                VisibilityScope::for_agent(AgentId("FORGE".into())),
+            )
+            .await
+            .unwrap();
+        let forks = brain
+            .fork_counterfactual(&seed.id, "path_a", "path_b")
+            .await
+            .unwrap();
+        assert_eq!(forks.len(), 2);
+
+        let app = build_router(Arc::clone(&brain));
+
+        // 1. GET /hope/telemetry
+        let tel_resp = app
+            .clone()
+            .oneshot(Request::get("/hope/telemetry").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(tel_resp.status(), StatusCode::OK);
+        let tel_bytes = axum::body::to_bytes(tel_resp.into_body(), 65_536)
+            .await
+            .unwrap();
+        let tel: Value = serde_json::from_slice(&tel_bytes).unwrap();
+        assert!(tel["clock"].is_object());
+        assert!(tel["fast_matrix"].is_object());
+        assert!(tel["quadrants"].is_object());
+        assert!(tel["l5"].is_object());
+        assert!(tel["proactive_impulses"].is_array());
+
+        // 2. GET /jepa/forks
+        let forks_resp = app
+            .clone()
+            .oneshot(Request::get("/jepa/forks").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(forks_resp.status(), StatusCode::OK);
+        let forks_bytes = axum::body::to_bytes(forks_resp.into_body(), 65_536)
+            .await
+            .unwrap();
+        let forks_json: Value = serde_json::from_slice(&forks_bytes).unwrap();
+        assert_eq!(forks_json["forks"].as_array().unwrap().len(), 2);
+
+        // 3. POST /hitl/adjudicate
+        let adj_body = json!({
+            "branch_id": forks[0].branch_id,
+            "decision": "approve",
+            "agent_id": "FORGE"
+        });
+        let adj_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/hitl/adjudicate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(adj_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(adj_resp.status(), StatusCode::OK);
+        let adj_bytes = axum::body::to_bytes(adj_resp.into_body(), 65_536)
+            .await
+            .unwrap();
+        let adj_json: Value = serde_json::from_slice(&adj_bytes).unwrap();
+        assert_eq!(adj_json["status"].as_str(), Some("promoted"));
+
+        // 4. POST /model/switch (unknown profile -> 400 Bad Request, fail-closed)
+        let bad_sw = json!({ "profile_id": "nonexistent/model-v999", "force": false });
+        let sw_resp = app
+            .oneshot(
+                Request::post("/model/switch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_sw.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sw_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -1,17 +1,17 @@
+#![forbid(unsafe_code)]
+
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::params;
 
 use super::{
-    row::{row_to_raw, SELECT_COLS},
     SqliteStore,
+    row::{SELECT_COLS, row_to_raw},
 };
 use crate::{
     models::MemoryNode,
     types::{MemoryId, VisibilityScope},
 };
-
-const IN_CHUNK: usize = 500;
 
 impl SqliteStore {
     // -----------------------------------------------------------------------
@@ -43,7 +43,7 @@ impl SqliteStore {
     }
 
     pub async fn list_agents(&self) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT id, name, description, registered_at, last_seen, metadata \
              FROM agents ORDER BY name",
@@ -77,7 +77,7 @@ impl SqliteStore {
     // -----------------------------------------------------------------------
 
     pub async fn list_threads(&self, scope: &VisibilityScope) -> Result<Vec<String>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.thread_sql_filter();
         let sql = format!(
             "SELECT DISTINCT thread_id FROM memories \
@@ -102,7 +102,7 @@ impl SqliteStore {
         thread_id: &str,
         scope: &VisibilityScope,
     ) -> Result<Vec<MemoryNode>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.thread_sql_filter();
         let sql = format!(
             "SELECT {SELECT_COLS} FROM memories \
@@ -125,7 +125,7 @@ impl SqliteStore {
     }
 
     /// Soft-delete thread memories owned by `scope` (`C-06`), evicting their
-    /// `memory_vectors` rowids (`H-04`) and returning the deleted `MemoryId`s
+    /// vectors from `PureVecIndex` (`H-04`) and returning the deleted `MemoryId`s
     /// so `StorageCoordinator::prune_thread` can evict them from `petgraph` (`H-11`).
     pub async fn prune_thread_ids(
         &self,
@@ -138,37 +138,27 @@ impl SqliteStore {
         let sql = format!(
             "UPDATE memories SET deleted_at = ? \
              WHERE thread_id = ? AND deleted_at IS NULL AND {scope_sql} \
-             RETURNING rowid, id"
+             RETURNING id"
         );
         let now = Utc::now().to_rfc3339();
         let tid = thread_id.to_string();
         let mut deleted = Vec::new();
-        let mut deleted_rowids = Vec::new();
         {
             let mut dp: Vec<&dyn rusqlite::ToSql> = vec![&now, &tid];
             for s in &scope_params {
                 dp.push(s);
             }
             let mut stmt = tx.prepare(&sql)?;
-            let rows = stmt.query_map(dp.as_slice(), |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let rows = stmt.query_map(dp.as_slice(), |r| r.get::<_, String>(0))?;
             for r in rows {
-                let (rowid, id) = r?;
-                deleted_rowids.push(rowid);
-                deleted.push(MemoryId(id));
-            }
-        }
-        if self.vec_available && !deleted_rowids.is_empty() {
-            for rchunk in deleted_rowids.chunks(IN_CHUNK) {
-                let placeholders = vec!["?"; rchunk.len()].join(", ");
-                let sql = format!("DELETE FROM memory_vectors WHERE rowid IN ({placeholders})");
-                let dp: Vec<&dyn rusqlite::ToSql> =
-                    rchunk.iter().map(|r| r as &dyn rusqlite::ToSql).collect();
-                tx.execute(&sql, dp.as_slice())?;
+                deleted.push(MemoryId(r?));
             }
         }
         tx.commit()?;
+        drop(conn);
+        if !deleted.is_empty() {
+            self.vec_index.remove_batch(&deleted);
+        }
         Ok(deleted)
     }
 
@@ -186,7 +176,7 @@ impl SqliteStore {
         scope: &VisibilityScope,
         limit: usize,
     ) -> Result<Vec<MemoryNode>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let tag_val = format!("to:{agent_id}");
         let limit_val = limit as i64;
@@ -216,7 +206,7 @@ impl SqliteStore {
     // -----------------------------------------------------------------------
 
     pub async fn list_tags(&self, scope: &VisibilityScope) -> Result<Vec<serde_json::Value>> {
-        let conn = self.conn.lock().await;
+        let conn = self.read_conn.lock().await;
         let (scope_sql, scope_params) = scope.sql_filter();
         let sql = format!(
             "SELECT value, COUNT(*) as cnt \

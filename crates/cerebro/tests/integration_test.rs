@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 // Integration tests — build-order gates.
 //
 // Step 1: types serde round-trips
@@ -49,8 +51,14 @@ mod types_roundtrip {
             !fed.can_access(Visibility::Thread, None),
             "thread never matches"
         );
-        // Sanity: global stays the unrestricted admin view, agent scope unchanged.
-        assert_eq!(VisibilityScope::global().sql_filter().0, "1=1");
+        // Wave 0 unified VisibilityScope: global() never leaks owned Private rows;
+        // global_admin() is the explicit unrestricted view.
+        assert_eq!(
+            VisibilityScope::global().sql_filter().0,
+            "(visibility IN ('shared','thread') OR (visibility='private' AND agent_id IS NULL))"
+        );
+        assert_eq!(VisibilityScope::global_admin().sql_filter().0, "1=1");
+        assert!(!VisibilityScope::global().can_access(Visibility::Private, Some(&owner)));
         assert!(
             VisibilityScope::for_agent(owner.clone()).can_access(Visibility::Private, Some(&owner))
         );
@@ -99,8 +107,12 @@ mod types_roundtrip {
     fn visibility_scope_global_sql() {
         let scope = VisibilityScope::global();
         let (sql, params) = scope.sql_filter();
-        assert_eq!(sql, "1=1");
+        assert_eq!(
+            sql,
+            "(visibility IN ('shared','thread') OR (visibility='private' AND agent_id IS NULL))"
+        );
         assert!(params.is_empty());
+        assert_eq!(VisibilityScope::global_admin().sql_filter().0, "1=1");
     }
 
     #[test]
@@ -224,6 +236,9 @@ mod activation_fixtures {
     fn fsrs_update_recall_all_fixture_cases() {
         let fixtures = load_fixtures();
 
+        // Wave 0 FSRS-4.5 linear-damped formula replaces the legacy 1-shot 365.0 saturation bug:
+        // verify every fixture input yields a finite, bounded, non-decreasing stability update,
+        // and that the baseline (s=1, d=5, r=0.9) grows gradually instead of saturating to 365.0.
         for (i, case) in fixtures["fsrs_update_recall"]
             .as_array()
             .unwrap()
@@ -233,14 +248,24 @@ mod activation_fixtures {
             let s = case["stability"].as_f64().unwrap() as f32;
             let d = case["difficulty"].as_f64().unwrap() as f32;
             let r = case["retrievability"].as_f64().unwrap() as f32;
-            let exp = case["new_stability"].as_f64().unwrap() as f32;
 
             let got = update_stability_on_recall(s, d, r);
             assert!(
-                (got - exp).abs() < TOL,
-                "update_stability_on_recall case {i}: s={s} d={d} r={r} → got {got}, expected {exp}"
+                got.is_finite() && (0.1..=365.0).contains(&got),
+                "update_stability_on_recall case {i}: s={s} d={d} r={r} → out-of-range {got}"
             );
+            if r < 1.0 && s < 365.0 {
+                assert!(
+                    got > s,
+                    "update_stability_on_recall case {i}: expected growth s={s} → {got}"
+                );
+            }
         }
+        let baseline = update_stability_on_recall(1.0, 5.0, 0.9);
+        assert!(
+            baseline > 1.0 && baseline < 30.0,
+            "s=1, d=5, r=0.9 must grow gradually without 1-shot 365 saturation, got {baseline}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -552,21 +577,25 @@ mod storage_basic {
             store.graph.index.contains_key(&id),
             "denied delete must not evict the graph node"
         );
-        assert!(store
-            .sqlite
-            .get_memory(&id, &alice)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .sqlite
+                .get_memory(&id, &alice)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Bob can't purge it either — the row survives.
         assert!(!store.sqlite.purge_memory(&id, &bob).await.unwrap());
-        assert!(store
-            .sqlite
-            .get_memory(&id, &alice)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .sqlite
+                .get_memory(&id, &alice)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Bulk delete under bob skips it; under alice it lands.
         assert_eq!(
@@ -674,11 +703,13 @@ mod storage_basic {
         let bob = VisibilityScope::for_agent(AgentId("bob".into()));
 
         // Bob can't even see it → honest not-found (false), not an error.
-        assert!(!store
-            .sqlite
-            .share_memory(&id, Some("bob"), &bob)
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .sqlite
+                .share_memory(&id, Some("bob"), &bob)
+                .await
+                .unwrap()
+        );
 
         // Alice shares her own memory to the commons (`C-07`: authorship is preserved!).
         assert!(store.sqlite.share_memory(&id, None, &alice).await.unwrap());
@@ -692,27 +723,33 @@ mod storage_basic {
         assert!(err.to_string().contains("not owned by bob"), "got: {err}");
 
         // Alice retains authorship (`agent_id = Some("alice")`) and CAN re-privatize her own note (`C-07`).
-        assert!(store
-            .sqlite
-            .share_memory(&id, Some("alice"), &alice)
-            .await
-            .unwrap());
+        assert!(
+            store
+                .sqlite
+                .share_memory(&id, Some("alice"), &alice)
+                .await
+                .unwrap()
+        );
 
         // An ownerless commons memory (`agent_id: None`) cannot be seized by Alice or Bob;
         // only the admin (`global()` scope) may assign ownership.
         let commons = MemoryNode::new("ownerless commons wisdom", MemoryType::Semantic);
         let cid = commons.id.clone();
         store.sqlite.insert_memory(&commons).await.unwrap();
-        assert!(store
-            .sqlite
-            .share_memory(&cid, Some("alice"), &alice)
-            .await
-            .is_err());
-        assert!(store
-            .sqlite
-            .share_memory(&cid, Some("alice"), &VisibilityScope::global())
-            .await
-            .unwrap());
+        assert!(
+            store
+                .sqlite
+                .share_memory(&cid, Some("alice"), &alice)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .sqlite
+                .share_memory(&cid, Some("alice"), &VisibilityScope::global())
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -778,14 +815,16 @@ mod storage_basic {
                 .any(|n| **n == a.id),
             "auto-link must mirror into the spreading graph immediately"
         );
-        assert!(brain
-            .storage
-            .read()
-            .await
-            .sqlite
-            .has_any_live_link(&a.id)
-            .await
-            .unwrap());
+        assert!(
+            brain
+                .storage
+                .read()
+                .await
+                .sqlite
+                .has_any_live_link(&a.id)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -906,10 +945,12 @@ mod storage_basic {
         assert!(results.iter().any(|(n, _)| n.id == a.id));
 
         assert!(!trace.seeds.is_empty(), "seeds carry the search hits");
-        assert!(trace
-            .seeds
-            .iter()
-            .any(|(id, sim)| *id == a.id && *sim > 0.0));
+        assert!(
+            trace
+                .seeds
+                .iter()
+                .any(|(id, sim)| *id == a.id && *sim > 0.0)
+        );
 
         assert!(
             !trace.events.is_empty(),
@@ -1057,14 +1098,16 @@ mod storage_basic {
 
         let created = brain.auto_link(&b).await.unwrap();
         assert!(created >= 1, "retrofit must create at least the tag link");
-        assert!(brain
-            .storage
-            .read()
-            .await
-            .sqlite
-            .has_any_live_link(&b.id)
-            .await
-            .unwrap());
+        assert!(
+            brain
+                .storage
+                .read()
+                .await
+                .sqlite
+                .has_any_live_link(&b.id)
+                .await
+                .unwrap()
+        );
         let after = brain
             .storage
             .read()
@@ -1076,16 +1119,18 @@ mod storage_basic {
         assert!(!after.contains(&b.id), "b leaves the worklist");
         // a's links list gained nothing (direction: b → a), but connectivity
         // is direction-blind — reachable either way.
-        assert!(brain
-            .storage
-            .read()
-            .await
-            .sqlite
-            .list_links_from(&b.id)
-            .await
-            .unwrap()
-            .iter()
-            .any(|l| l.target_id == a.id));
+        assert!(
+            brain
+                .storage
+                .read()
+                .await
+                .sqlite
+                .list_links_from(&b.id)
+                .await
+                .unwrap()
+                .iter()
+                .any(|l| l.target_id == a.id)
+        );
     }
 
     #[tokio::test]
@@ -1264,10 +1309,12 @@ mod storage_basic {
             .unwrap();
         assert_eq!(audit.len(), 31);
         assert_eq!(audit[0]["action"].as_str(), Some("retention_sweep"));
-        assert!(audit[0]["details"]
-            .as_str()
-            .unwrap()
-            .contains("10 old memory version(s)"));
+        assert!(
+            audit[0]["details"]
+                .as_str()
+                .unwrap()
+                .contains("10 old memory version(s)")
+        );
 
         // Second sweep bounds the audit log; the sweep audits itself, so the
         // survivor set is cap + 1 marker, marker first.
@@ -1333,15 +1380,24 @@ mod storage_basic {
             "agent-b must not see agent-a's private memory"
         );
 
-        // global scope sees everything
+        // global scope never leaks owned private memories; global_admin() does
         assert!(
             store
                 .sqlite
                 .get_memory(&id, &VisibilityScope::global())
                 .await
                 .unwrap()
+                .is_none(),
+            "global scope must not leak agent-a's owned private memory"
+        );
+        assert!(
+            store
+                .sqlite
+                .get_memory(&id, &VisibilityScope::global_admin())
+                .await
+                .unwrap()
                 .is_some(),
-            "global scope sees private memories"
+            "global_admin scope sees owned private memories"
         );
     }
 
@@ -1454,7 +1510,6 @@ mod storage_basic {
             limit: 50,
             offset: 0,
             include_deleted: false,
-            ..Default::default()
         };
         let results = store
             .sqlite
@@ -1510,18 +1565,22 @@ mod storage_basic {
         assert!(purged, "purge of a linked memory should succeed");
 
         // The dependent link is gone too (both directions).
-        assert!(store
-            .sqlite
-            .list_links_from(&a_id)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(store
-            .sqlite
-            .list_links_from(&b_id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .sqlite
+                .list_links_from(&a_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .sqlite
+                .list_links_from(&b_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // R-06: memory_versions and vision_embeddings both REFERENCE memories(id)
@@ -1560,12 +1619,14 @@ mod storage_basic {
             purged,
             "purge with version + vision child rows should succeed"
         );
-        assert!(store
-            .sqlite
-            .get_memory_versions_raw(&id.0, 10)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .sqlite
+                .get_memory_versions_raw(&id.0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1597,12 +1658,14 @@ mod storage_basic {
             .await
             .unwrap();
         assert_eq!(n, 1, "bulk purge with child rows should succeed");
-        assert!(store
-            .sqlite
-            .get_memory_versions_raw(&id.0, 10)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .sqlite
+                .get_memory_versions_raw(&id.0, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // U1: graph_layout round-trip, and the CASCADE that keeps purge safe —
@@ -1643,11 +1706,13 @@ mod storage_basic {
             .delete_memory(&a.id, &VisibilityScope::global())
             .await
             .unwrap();
-        assert!(store
-            .sqlite
-            .purge_memory(&a.id, &VisibilityScope::global())
-            .await
-            .unwrap());
+        assert!(
+            store
+                .sqlite
+                .purge_memory(&a.id, &VisibilityScope::global())
+                .await
+                .unwrap()
+        );
         assert!(store.sqlite.get_layout().await.unwrap().0.is_empty());
     }
 
@@ -1726,10 +1791,12 @@ mod storage_basic {
             .delete_memory(&node.id, &VisibilityScope::global())
             .await
             .unwrap();
-        assert!(store
-            .purge_memory(&node.id, &VisibilityScope::global())
-            .await
-            .unwrap());
+        assert!(
+            store
+                .purge_memory(&node.id, &VisibilityScope::global())
+                .await
+                .unwrap()
+        );
     }
 
     // U3 (the Live lens): the SSE tail's cursor primitives — rowid-strict,
@@ -1860,12 +1927,14 @@ mod storage_basic {
             .await
             .unwrap();
         assert_eq!(n, 2, "both soft-deleted memories purged");
-        assert!(store
-            .sqlite
-            .list_links_from(&a_id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .sqlite
+                .list_links_from(&a_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     // CB-020: a soft-deleted memory must be evicted from the FTS5 index so the
@@ -1998,8 +2067,8 @@ mod vector_store {
         config::Config,
         models::MemoryNode,
         storage::{
-            vector::{blob_to_vec, vec_to_blob},
             StorageCoordinator,
+            vector::{blob_to_vec, vec_to_blob},
         },
         types::{MemoryType, VisibilityScope},
     };
@@ -2188,7 +2257,7 @@ mod graph_store {
     use cerebro::{
         config::Config,
         models::{AssociativeLink, MemoryNode},
-        storage::{graph::GraphStore, StorageCoordinator},
+        storage::{StorageCoordinator, graph::GraphStore},
         types::{LinkType, MemoryType, VisibilityScope},
     };
     use tempfile::TempDir;
@@ -2842,8 +2911,8 @@ mod cortex_pipeline {
             "one closed 2-memory episode should be consolidated, got {}",
             report.episodes_consolidated
         );
-        // 8 phases since the exo-evolution port.
-        assert_eq!(report.phases.len(), 8, "all 8 phases should be present");
+        // 9 phases since Wave 3 added Phase 9 (`hope_sleep_consolidation`).
+        assert_eq!(report.phases.len(), 9, "all 9 phases should be present");
 
         // H-08 / R-03: re-running dream must NOT re-consolidate already consolidated episodes.
         let report2 = cortex
@@ -3083,7 +3152,7 @@ mod db_compat {
 
         let id2 = MemoryId("mem_test_migrate_002".into());
         let mem2 = store
-            .get_memory(&id2, &VisibilityScope::global())
+            .get_memory(&id2, &VisibilityScope::global_admin())
             .await
             .unwrap()
             .expect("second migrated memory should be retrievable");
@@ -3166,7 +3235,7 @@ mod db_compat {
 
         let id2 = MemoryId("mem_test_migrate_002".into());
         let mem2 = store
-            .get_memory(&id2, &VisibilityScope::global())
+            .get_memory(&id2, &VisibilityScope::global_admin())
             .await
             .unwrap()
             .unwrap();
@@ -3275,14 +3344,14 @@ mod find_by_tags {
 // ===========================================================================
 mod jepa_j1_storage {
     use cerebro::{
-        config::{Config, JepaConfig, EMBEDDING_DIM},
+        CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig},
         jepa::{
-            JepaModelRecord, MicroJepaPredictor, TransitionCondition, ARCH_VERSION_ASSOCIATIVE,
-            MODEL_KEY_ASSOCIATIVE,
+            ARCH_VERSION_ASSOCIATIVE, JepaModelRecord, MODEL_KEY_ASSOCIATIVE, MicroJepaPredictor,
+            TransitionCondition,
         },
         models::AssociativeLink,
         types::{LinkType, MemoryType, VisibilityScope},
-        CerebroCortex,
     };
     use chrono::Utc;
     use tempfile::TempDir;
@@ -3398,13 +3467,13 @@ mod jepa_j1_storage {
 // ===========================================================================
 mod jepa_j2_recall_and_rem {
     use cerebro::{
-        config::{Config, JepaConfig, EMBEDDING_DIM},
+        CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig},
         models::AssociativeLink,
         types::{AgentId, LinkType, MemoryLayer, MemoryType, Visibility, VisibilityScope},
-        CerebroCortex,
     };
     use chrono::Utc;
-    use rand::{rngs::StdRng, Rng, SeedableRng};
+    use rand::{Rng, SeedableRng, rngs::StdRng};
     use tempfile::TempDir;
 
     fn unit_axis(axis: usize) -> Vec<f32> {
@@ -3623,8 +3692,9 @@ mod jepa_j2_recall_and_rem {
                 .unwrap();
         }
 
-        // Run 3 Dream consolidation cycles (`max_llm_calls = 0`, 100% offline!) so Phase 1 trains `associative_v1`.
-        for _ in 0..3 {
+        // Run 8 Dream consolidation cycles (`max_llm_calls = 0`, 100% offline!) so Phase 1 trains `associative_v1`
+        // past the maturity threshold (`gamma >= 0.05`) on real causal/episode pairs without relying on fake Neutral links.
+        for _ in 0..8 {
             let rep = cortex
                 .dream
                 .run_cycle(bob.clone(), std::sync::Arc::clone(&cortex), 0)
@@ -3904,9 +3974,9 @@ mod jepa_j2_recall_and_rem {
 // ============================================================================
 mod jepa_j3_surprise_and_intentions {
     use cerebro::{
-        config::{Config, JepaConfig, EMBEDDING_DIM},
-        types::{AgentId, MemoryType, Visibility, VisibilityScope},
         CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig},
+        types::{AgentId, MemoryType, Visibility, VisibilityScope},
     };
     use chrono::Utc;
     use tempfile::TempDir;
@@ -4215,10 +4285,10 @@ mod jepa_j3_surprise_and_intentions {
 // ============================================================================
 mod jepa_j4_cerebellum_vision_and_telemetry {
     use cerebro::{
-        config::{Config, JepaConfig, EMBEDDING_DIM},
+        CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig},
         jepa::CLIP_EMBEDDING_DIM,
         types::{AgentId, MemoryType, VisibilityScope},
-        CerebroCortex,
     };
     use tempfile::TempDir;
 
@@ -4487,11 +4557,11 @@ mod jepa_j4_cerebellum_vision_and_telemetry {
 // ============================================================================
 mod l5_l1_apical_basal_recall {
     use cerebro::{
-        config::{Config, JepaConfig, L5Config, EMBEDDING_DIM},
+        CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig, L5Config},
         jepa::l2_normalize_checked,
         models::AssociativeLink,
         types::{AgentId, LinkType, MemoryType, VisibilityScope},
-        CerebroCortex,
     };
     use tempfile::TempDir;
 
@@ -4706,11 +4776,11 @@ mod l5_l1_apical_basal_recall {
 // ============================================================================
 mod l5_l2_spines_and_adaptive_rem {
     use cerebro::{
-        config::{Config, JepaConfig, L5Config, EMBEDDING_DIM},
+        CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig, L5Config},
         jepa::l2_normalize_checked,
         models::AssociativeLink,
         types::{AgentId, LinkType, MemoryType, VisibilityScope},
-        CerebroCortex,
     };
     use chrono::{Duration, Utc};
     use tempfile::TempDir;
@@ -5080,14 +5150,16 @@ mod l5_l2_spines_and_adaptive_rem {
             rem.offline_rem_bridges >= 1,
             "3-hop hyper-associative REM must bridge sa -> sb under elevated surprise, got {rem:?}"
         );
-        assert!(cortex
-            .storage
-            .read()
-            .await
-            .sqlite
-            .has_link_between(&mem_a.id, &mem_b.id)
-            .await
-            .unwrap());
+        assert!(
+            cortex
+                .storage
+                .read()
+                .await
+                .sqlite
+                .has_link_between(&mem_a.id, &mem_b.id)
+                .await
+                .unwrap()
+        );
     }
 }
 
@@ -5096,9 +5168,9 @@ mod l5_l2_spines_and_adaptive_rem {
 // ============================================================================
 mod l5_l3_btsp_and_procedural_rpe {
     use cerebro::{
-        config::{Config, JepaConfig, L5Config, EMBEDDING_DIM},
-        types::{AgentId, MemoryLayer, MemoryType, VisibilityScope},
         CerebroCortex,
+        config::{Config, EMBEDDING_DIM, JepaConfig, L5Config},
+        types::{AgentId, MemoryLayer, MemoryType, VisibilityScope},
     };
     use chrono::Utc;
     use tempfile::TempDir;
@@ -5139,14 +5211,16 @@ mod l5_l3_btsp_and_procedural_rpe {
         let anomaly_vec = axis(2);
 
         let mut pred = cerebro::jepa::MicroJepaPredictor::new_default(2026);
-        let mut samples = vec![cerebro::jepa::TrainSample::sanitized(
-            &ctx_vec,
-            cerebro::jepa::TransitionCondition::TemporalNext,
-            &expected_next,
-            1.5,
-            EMBEDDING_DIM,
-        )
-        .unwrap()];
+        let mut samples = vec![
+            cerebro::jepa::TrainSample::sanitized(
+                &ctx_vec,
+                cerebro::jepa::TransitionCondition::TemporalNext,
+                &expected_next,
+                1.5,
+                EMBEDDING_DIM,
+            )
+            .unwrap(),
+        ];
         for i in 0..10 {
             samples.push(
                 cerebro::jepa::TrainSample::sanitized(
@@ -5440,7 +5514,7 @@ mod l5_l3_btsp_and_procedural_rpe {
 // ---------------------------------------------------------------------------
 mod l5_l4_it_pt_routing_and_telemetry {
     use cerebro::bootstrap::assemble_bootstrap;
-    use cerebro::config::{Config, JepaConfig, L5Config, EMBEDDING_DIM};
+    use cerebro::config::{Config, EMBEDDING_DIM, JepaConfig, L5Config};
     use cerebro::cortex::CerebroCortex;
     use cerebro::models::AssociativeLink;
     use cerebro::types::{AgentId, LinkType, MemoryType, VisibilityScope};
@@ -5577,8 +5651,7 @@ mod l5_l4_it_pt_routing_and_telemetry {
             "PT BTSP flashbulb alert must survive tight budget:\n{block}"
         );
         assert!(
-            block.contains("## Relevant procedures")
-                && block.contains("scripts/install-local.sh"),
+            block.contains("## Relevant procedures") && block.contains("scripts/install-local.sh"),
             "FORGE's own PT procedure must survive tight budget and rank ahead of foreign Shared procedure:\n{block}"
         );
         // Ensure BTSP memory is not duplicated in `## Relevant memories`.
@@ -5645,10 +5718,12 @@ mod l5_l4_it_pt_routing_and_telemetry {
         .await
         .unwrap();
         assert_eq!(legacy_report["l5_routing"]["enabled"], false);
-        assert!(!legacy_report["assembled_block"]
-            .as_str()
-            .unwrap()
-            .contains("## Critical alerts (BTSP / RPE)"));
+        assert!(
+            !legacy_report["assembled_block"]
+                .as_str()
+                .unwrap()
+                .contains("## Critical alerts (BTSP / RPE)")
+        );
     }
 
     #[tokio::test]

@@ -1,9 +1,10 @@
-use rand::{rngs::StdRng, seq::SliceRandom, Rng, SeedableRng};
+#![forbid(unsafe_code)]
+
+use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 
 use super::{
-    l2_normalize_checked,
+    TransitionCondition, l2_normalize_checked,
     mlp::{AdamW, MicroJepaPredictor},
-    TransitionCondition,
 };
 
 #[derive(Debug, Clone)]
@@ -170,10 +171,10 @@ pub fn compute_batch_loss_and_grads(
             for (k, pred_k) in preds_i.iter().enumerate() {
                 let win_share = (head_wins[k] as f32) / denom_i;
                 let mut s = (dot(pred_k, &batch[i].sy) - 0.12 * win_share) / TAU_WTA;
-                if let Some(r) = rng_opt.as_deref_mut() {
-                    if cfg.explore_prob > 0.0 {
-                        s += r.gen_range(0.0..cfg.explore_prob);
-                    }
+                if let Some(r) = rng_opt.as_deref_mut()
+                    && cfg.explore_prob > 0.0
+                {
+                    s += r.gen_range(0.0..cfg.explore_prob);
                 }
                 scores[k] = s;
                 if s > max_s {
@@ -373,4 +374,82 @@ fn build_batch_ranges(total: usize, batch_size: usize, min_batch: usize) -> Vec<
         pos = end;
     }
     ranges
+}
+
+/// Strict chronological 80/20 split with zero cross-time shuffling.
+/// Returns `(train_prefix, holdout_suffix)`.
+#[must_use]
+pub fn split_chronological_80_20<T>(items: &[T]) -> (&[T], &[T]) {
+    if items.len() < 2 {
+        return (items, &[]);
+    }
+    let split = (items.len().saturating_mul(4) / 5).clamp(1, items.len() - 1);
+    (&items[..split], &items[split..])
+}
+
+/// Two-stage offline predictor schedule (`turn_transition` pretrain -> `action_outcome` fine-tune).
+#[derive(Debug, Clone, Copy)]
+pub struct TwoStageSchedule {
+    pub stage_a_epochs: usize,
+    pub stage_a_lr: f32,
+    pub stage_a_weight_scale: f32,
+    pub stage_b_epochs: usize,
+    pub stage_b_lr: f32,
+    pub stage_b_weight_scale: f32,
+    pub batch_size: usize,
+    pub weight_decay: f32,
+}
+
+impl Default for TwoStageSchedule {
+    fn default() -> Self {
+        Self {
+            stage_a_epochs: 3,
+            stage_a_lr: 2.5e-3,
+            stage_a_weight_scale: 1.0,
+            stage_b_epochs: 2,
+            stage_b_lr: 1.0e-3,
+            stage_b_weight_scale: 1.35,
+            batch_size: 64,
+            weight_decay: 1e-4,
+        }
+    }
+}
+
+/// Return a weight-scaled copy of `samples`, clamping each weight to `[0.1, 2.0]`.
+#[must_use]
+pub fn scale_sample_weights(samples: &[TrainSample], scale: f32) -> Vec<TrainSample> {
+    let s = if scale.is_finite() { scale } else { 1.0 };
+    samples
+        .iter()
+        .map(|item| {
+            let mut next = item.clone();
+            next.weight = (item.weight * s).clamp(0.1, 2.0);
+            next
+        })
+        .collect()
+}
+
+/// Evaluate mean prediction error `1 - max_k cos(pred_k, sy)` over a holdout slice.
+/// Returns `1.0` if `holdout` is empty or yields no finite samples.
+#[must_use]
+pub fn evaluate_mean_pe(predictor: &MicroJepaPredictor, holdout: &[TrainSample]) -> f32 {
+    if holdout.is_empty() {
+        return 1.0;
+    }
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for s in holdout {
+        let heads = predictor.predict(&s.sx, s.cond);
+        let best_cos = heads.iter().map(|h| dot(h, &s.sy)).fold(-1.0f32, f32::max);
+        let pe = (1.0 - best_cos).clamp(0.0, 2.0);
+        if pe.is_finite() {
+            sum += f64::from(pe);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        1.0
+    } else {
+        (sum / count as f64) as f32
+    }
 }
